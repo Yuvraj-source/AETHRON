@@ -288,9 +288,9 @@ def speak(text, mode=None) -> bool:
         return False
 
     mode = VoiceMode(mode) if mode is not None else _current_mode
-    _stop_event.clear()
 
     with _speak_lock:
+        _stop_event.clear()
         # --- Primary backend: pyttsx3 (Windows SAPI5, no external binary) ---
         if _TTS_DEPS_AVAILABLE:
             eng = _get_tts_engine()

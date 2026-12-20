@@ -65,7 +65,7 @@ def _get_model():
 
     if _model is None:
         try:
-            print("AETHRON: Loading Whisper Small English...")
+            print(f"AETHRON: Loading Whisper model ({MODEL_NAME})...")
             _model = WhisperModel(
                 MODEL_NAME,
                 device="cpu",
@@ -177,6 +177,10 @@ def listen_once(timeout=LISTEN_TIMEOUT):
         print("AETHRON: No speech detected.")
         return ""
 
+    if _stop_event.is_set():
+        print("\nAETHRON: Listening cancelled.")
+        return ""
+
     audio = np.concatenate(captured_audio)
 
     print("AETHRON: Transcribing...")
@@ -190,6 +194,10 @@ def listen_once(timeout=LISTEN_TIMEOUT):
         )
     except Exception as error:  # pragma: no cover - environment-dependent
         print("[STT error] Transcription failed: %s" % error)
+        return ""
+
+    if _stop_event.is_set():
+        print("\nAETHRON: Listening cancelled.")
         return ""
 
     recognised_text = " ".join(

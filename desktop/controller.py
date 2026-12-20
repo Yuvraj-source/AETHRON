@@ -80,6 +80,9 @@ class DesktopController:
         self._state: str = STATE_READY
         self._state_detail: str = "Ready"
         self._shutdown = threading.Event()
+        self._listen_cancelled = threading.Event()
+        self._speak_lock = threading.Lock()
+        self._speak_gen = 0
         self._busy_chat = False
         self._busy_listen = False
         self._busy_speak = False
@@ -527,18 +530,33 @@ class DesktopController:
         self._emit("settings", **self.settings.to_dict())
 
     def speak_text(self, text: str) -> Optional[threading.Thread]:
-        if not self._tts_available or not (text or "").strip():
+        if (
+            self._shutdown.is_set()
+            or not self._tts_available
+            or not (text or "").strip()
+        ):
             return None
 
+        # Prevent duplicate/overlapping speech: cancel any active utterance first.
+        if self._busy_speak:
+            self.stop_speaking()
+
+        with self._speak_lock:
+            self._speak_gen += 1
+            my_gen = self._speak_gen
+
         def _work() -> None:
+            if self._shutdown.is_set() or my_gen != self._speak_gen:
+                return
             self._busy_speak = True
             self._set_state(STATE_SPEAKING, "Speaking…")
             self._emit_voice_state("speaking", "Playing response via TTS…")
+            delivered = False
             try:
                 speak_fn, _, set_mode = self._resolve_tts()
                 if set_mode is not None:
                     set_mode(self.settings.voice_mode)
-                speak_fn(text.strip())
+                delivered = bool(speak_fn(text.strip()))
             except Exception as exc:
                 self._emit(
                     "system_message",
@@ -547,10 +565,14 @@ class DesktopController:
                     time=_timestamp(),
                 )
             finally:
-                self._busy_speak = False
-                self._emit_voice_state("idle", "Voice ready")
-                if not (self._busy_chat or self._busy_listen or self._busy_mission):
-                    self._set_state(STATE_READY, "Ready")
+                if my_gen == self._speak_gen:
+                    self._busy_speak = False
+                    if delivered:
+                        self._emit_voice_state("idle", "Voice ready")
+                    else:
+                        self._emit_voice_state("idle", "Speech stopped or unavailable")
+                    if not (self._busy_chat or self._busy_listen or self._busy_mission):
+                        self._set_state(STATE_READY, "Ready")
 
         return self._spawn(_work, "aethron-tts")
 
@@ -577,6 +599,8 @@ class DesktopController:
 
     def start_listening(self) -> Optional[threading.Thread]:
         """Single-utterance push-to-talk capture (never auto-starts or loops)."""
+        if self._shutdown.is_set():
+            return None
         if not self._stt_available:
             self._emit(
                 "system_message",
@@ -587,6 +611,20 @@ class DesktopController:
             return None
         if self._busy_listen:
             return None
+        if self._busy_chat:
+            self._emit(
+                "system_message",
+                text="Please wait for the current response before speaking again.",
+                level="info",
+                time=_timestamp(),
+            )
+            return None
+
+        # Avoid capturing AETHRON's own speaker output if TTS is playing.
+        if self._busy_speak:
+            self.stop_speaking()
+
+        self._listen_cancelled.clear()
 
         def _work() -> None:
             self._busy_listen = True
@@ -609,7 +647,16 @@ class DesktopController:
                 self._busy_listen = False
                 self._emit_voice_state("idle", "Voice ready")
 
-            if self._shutdown.is_set():
+            if self._shutdown.is_set() or self._listen_cancelled.is_set():
+                if not self._shutdown.is_set():
+                    self._emit(
+                        "system_message",
+                        text="Listening cancelled.",
+                        level="info",
+                        time=_timestamp(),
+                    )
+                    if not (self._busy_chat or self._busy_mission):
+                        self._set_state(STATE_READY, "Ready")
                 return
 
             if transcript:
@@ -627,6 +674,7 @@ class DesktopController:
         return self._spawn(_work, "aethron-stt")
 
     def stop_listening(self) -> None:
+        self._listen_cancelled.set()
         try:
             _, stop_fn, _ = self._resolve_stt()
             if stop_fn is not None:
