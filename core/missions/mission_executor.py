@@ -272,11 +272,21 @@ class MissionExecutor:
                     ),
                 ), params
 
+            had_recorded_approval = step.get("approval_status") == "approved"
             # Expired, revoked, or bound to a different action/parameter set.
             self.safety.invalidate_step_approval(
                 mission_id, step["id"], skill_name
             )
             self.engine.update_step_approval(step["id"], "pending")
+            if had_recorded_approval:
+                return dict(
+                    result,
+                    allowed=False,
+                    reason=(
+                        "Previous approval expired, was revoked, or cleared "
+                        "after restart; re-approval is required."
+                    ),
+                ), params
             return dict(result, allowed=False), params
 
         return result, params
@@ -298,6 +308,17 @@ class MissionExecutor:
             self.engine.set_mission_status(
                 mission_id, "waiting_for_approval"
             )
+        self.engine.record_event(
+            mission_id,
+            "approval_requested",
+            step_id=step["id"],
+            actor="safety",
+            detail={
+                "position": step["position"],
+                "skill": step.get("skill_name"),
+                "reason": reason,
+            },
+        )
         return {
             "status": "waiting_for_approval",
             "step_id": step["id"],
@@ -362,8 +383,140 @@ class MissionExecutor:
             skill=skill_name,
         )
 
+    def _block_downstream_steps(self, mission_id: str, failed_step: Dict[str, Any],
+                                reason: str) -> List[int]:
+        """Mark pending steps dependent on ``failed_step`` as blocked."""
+        blocked_positions: List[int] = []
+        dependents = self.engine.get_blocked_by_failure_steps(mission_id)
+        for dep_step in dependents:
+            dep_reason = reason or (
+                f"Blocked because prerequisite step {failed_step['position']} "
+                "did not succeed."
+            )
+            try:
+                self.engine.block_step(dep_step["id"], reason=dep_reason)
+                blocked_positions.append(dep_step["position"])
+            except ValueError:
+                pass
+        return blocked_positions
+
+    def _finalize_when_no_ready_steps(self, mission_id: str,
+                                      mission: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute honest mission outcome when no runnable steps remain."""
+        running = self.engine.get_steps_by_status(mission_id, "running")
+        if running:
+            return {
+                "status": "error",
+                "message": (
+                    "Mission has running steps and cannot be finalized."
+                ),
+            }
+
+        # Block any pending steps whose dependencies have failed/blocked.
+        blocked_by_dep = self.engine.get_blocked_by_failure_steps(mission_id)
+        for dep_step in blocked_by_dep:
+            try:
+                self.engine.block_step(
+                    dep_step["id"],
+                    reason="Blocked by failed prerequisite step.",
+                )
+            except ValueError:
+                pass
+
+        refreshed = self.engine.get(mission_id) or mission
+        steps = refreshed.get("steps", [])
+        completed = [s for s in steps if s["status"] == "completed"]
+        failed = [s for s in steps if s["status"] == "failed"]
+        blocked = [s for s in steps if s["status"] == "blocked"]
+        pending = [s for s in steps if s["status"] == "pending"]
+        skipped = [s for s in steps if s["status"] == "skipped"]
+
+        if pending:
+            # Unresolvable remaining pending steps (should not happen after validation).
+            for st in pending:
+                try:
+                    self.engine.block_step(
+                        st["id"],
+                        reason="Blocked: unmet step dependencies.",
+                    )
+                except ValueError:
+                    pass
+            refreshed = self.engine.get(mission_id) or refreshed
+            blocked = [s for s in refreshed.get("steps", []) if s["status"] == "blocked"]
+
+        if not failed and not blocked:
+            unverified = [
+                s for s in completed
+                if s.get("verification_outcome") not in ("verified", None)
+            ]
+            outcome = "completed_unverified" if unverified else "completed"
+            report = self.format_final_report(mission_id, override_status="completed", override_outcome=outcome)
+            self.engine.finalize_mission(
+                mission_id, status="completed", outcome=outcome, report=report
+            )
+            return {
+                "status": "completed",
+                "outcome": outcome,
+                "message": f"Mission {refreshed['title']} completed.",
+                "report": report,
+            }
+
+        if completed and (failed or blocked):
+            report = self.format_final_report(
+                mission_id,
+                override_status="partial_success",
+                override_outcome="partial_success",
+            )
+            self.engine.finalize_mission(
+                mission_id,
+                status="partial_success",
+                outcome="partial_success",
+                report=report,
+                error=f"{len(failed)} failed, {len(blocked)} blocked.",
+            )
+            return {
+                "status": "partial_success",
+                "outcome": "partial_success",
+                "message": (
+                    f"Mission {refreshed['title']} partially completed "
+                    f"({len(completed)} completed, {len(failed)} failed, "
+                    f"{len(blocked)} blocked, {len(skipped)} skipped)."
+                ),
+                "report": report,
+            }
+
+        if failed:
+            err = failed[0].get("error") or "One or more steps failed."
+            report = self.format_final_report(
+                mission_id, override_status="failed", override_outcome="failed"
+            )
+            self.engine.finalize_mission(
+                mission_id, status="failed", outcome="failed",
+                report=report, error=err,
+            )
+            return {
+                "status": "failed",
+                "outcome": "failed",
+                "message": f"Mission {refreshed['title']} failed: {err}",
+                "report": report,
+            }
+
+        report = self.format_final_report(
+            mission_id, override_status="blocked", override_outcome="blocked"
+        )
+        self.engine.finalize_mission(
+            mission_id, status="blocked", outcome="blocked",
+            report=report, error="Mission steps are blocked.",
+        )
+        return {
+            "status": "blocked",
+            "outcome": "blocked",
+            "message": f"Mission {refreshed['title']} is blocked.",
+            "report": report,
+        }
+
     def execute_next_step(self, mission_id: str) -> Dict[str, Any]:
-        """Execute the next pending step for ``mission_id``.
+        """Execute the next ready step for ``mission_id``.
 
         Returns a dict with the step result and mission status. When a step
         needs approval, the mission is returned to WAITING_FOR_APPROVAL and
@@ -374,10 +527,18 @@ class MissionExecutor:
             return {"error": f"Mission {mission_id} not found."}
 
         status = mission["status"]
-        if status in {"completed", "failed", "cancelled"}:
+        if status in {"completed", "partial_success", "failed", "cancelled"}:
             return {
                 "status": status,
                 "message": f"Mission {mission_id} is already {status}.",
+            }
+        if status == "awaiting_clarification":
+            return {
+                "status": "awaiting_clarification",
+                "message": (
+                    f"Mission {mission_id} is awaiting clarification before "
+                    f"planning can finish."
+                ),
             }
         if status == "paused":
             return {
@@ -387,6 +548,14 @@ class MissionExecutor:
                     f"to resume."
                 ),
             }
+        if status == "blocked":
+            return {
+                "status": "blocked",
+                "message": (
+                    f"Mission {mission_id} is blocked: "
+                    f"{mission.get('error') or 'resolve blocked steps before resuming.'}"
+                ),
+            }
 
         if status == "queued":
             self.engine.plan_complete(mission_id)
@@ -394,6 +563,29 @@ class MissionExecutor:
             status = mission["status"]
 
         if status == "planned":
+            step = self.engine.next_step(mission_id)
+            if step is not None and not step.get("requires_approval"):
+                prepared, params, error = self._prepare_step(mission_id, step)
+                if error:
+                    self.engine.fail_step(step["id"], error)
+                    return self._failure_result(
+                        step, "execution_error", error, error
+                    )
+                evaluation, params = self._evaluate_step(
+                    mission_id, prepared, params
+                )
+                if evaluation["allowed"]:
+                    # Safe ready step can proceed; mission still stays gated
+                    # per-step whenever any later step requires approval.
+                    self.engine.set_mission_status(mission_id, "running")
+                    mission = self.engine.get(mission_id)
+                    status = mission["status"]
+                    return self._execute_step(mission_id, prepared)
+                if evaluation.get("approval_required"):
+                    return self._enter_waiting_for_approval(
+                        mission_id, prepared, evaluation["reason"]
+                    )
+                return self._denied_result(prepared, evaluation)
             if mission["requires_approval"]:
                 return self._wait_for_mission_approval(mission_id)
             self.engine.approve_mission(mission_id)
@@ -406,7 +598,7 @@ class MissionExecutor:
                 return {
                     "error": (
                         f"Mission {mission_id} is waiting for approval "
-                        f"but has no pending steps."
+                        f"but has no ready pending steps."
                     )
                 }
             prepared, params, error = self._prepare_step(mission_id, step)
@@ -434,21 +626,7 @@ class MissionExecutor:
         if status == "running":
             step = self.engine.next_step(mission_id)
             if step is None:
-                running = self.engine.get_steps_by_status(mission_id, "running")
-                failed = self.engine.get_steps_by_status(mission_id, "failed")
-                if running or failed:
-                    return {
-                        "status": "error",
-                        "message": (
-                            "Mission has running or failed steps and cannot "
-                            "be marked completed."
-                        ),
-                    }
-                self.engine.complete_mission(mission_id)
-                return {
-                    "status": "completed",
-                    "message": f"Mission {mission['title']} completed.",
-                }
+                return self._finalize_when_no_ready_steps(mission_id, mission)
 
             prepared, params, error = self._prepare_step(mission_id, step)
             if error:
@@ -509,6 +687,7 @@ class MissionExecutor:
         stop_statuses = {
             "error",
             "waiting_for_approval",
+            "awaiting_clarification",
             "completed",
             "partial_success",
             "blocked",
@@ -542,6 +721,33 @@ class MissionExecutor:
             result = self.execute_next_step(mission_id)
             iterations += 1
             status = result.get("status")
+
+            # A step-level result includes "step_id". When a single step
+            # completes, only stop the mission loop once the mission itself
+            # has reached a terminal state (otherwise keep executing remaining
+            # ready steps / finalize partial outcomes).
+            is_step_result = result.get("step_id") is not None
+            if is_step_result and status == "completed":
+                steps_executed += 1
+                mission_state = result.get("mission_status")
+                if mission_state in {
+                    "completed", "partial_success", "failed", "blocked", "cancelled"
+                }:
+                    report = self.format_final_report(mission_id)
+                    outcome = (
+                        self.engine.get(mission_id) or {}
+                    ).get("outcome") or mission_state
+                    self.engine.update_mission_report(
+                        mission_id, report, outcome=outcome
+                    )
+                    return {
+                        "status": mission_state,
+                        "outcome": outcome,
+                        "message": result.get("message", f"Mission {mission_state}."),
+                        "report": report,
+                        "steps_executed": steps_executed,
+                    }
+                continue
 
             if status in stop_statuses or (status is None and "error" in result):
                 result["steps_executed"] = steps_executed
@@ -768,9 +974,26 @@ class MissionExecutor:
                 f"Step {position} ({skill_name}) executed but verification "
                 f"failed: {detail}"
             )
+            is_optional = bool(prepared.get("is_optional"))
             self.engine.fail_step(
-                step_id, message, verification_outcome="unverified"
+                step_id, message,
+                verification_outcome="unverified",
+                fail_mission=not is_optional,
             )
+            self._block_downstream_steps(
+                mission_id, prepared,
+                f"Prerequisite step {position} failed verification.",
+            )
+            if is_optional:
+                return {
+                    "status": "optional_failed",
+                    "step_id": step_id,
+                    "position": position,
+                    "skill": skill_name,
+                    "reason": "verification_failed",
+                    "error": detail,
+                    "message": message,
+                }
             return self._failure_result(
                 prepared,
                 "verification_failed",
@@ -811,11 +1034,35 @@ class MissionExecutor:
             f"Step {position} ({skill_name}) failed: "
             f"{result.error or 'unknown error'}"
         )
+        is_optional = bool(prepared.get("is_optional"))
         self.engine.fail_step(
             step_id,
             result.error or "Execution failed.",
             verification_outcome="failed",
+            fail_mission=not is_optional,
         )
+        self._block_downstream_steps(
+            mission_id, prepared,
+            f"Prerequisite step {position} failed.",
+        )
+        if is_optional:
+            return {
+                "status": "optional_failed",
+                "step_id": step_id,
+                "position": position,
+                "skill": skill_name,
+                "reason": "execution_failed",
+                "error": result.error,
+                "message": message,
+            }
+        # If prior steps already succeeded on a hard failure, mark outcome honestly.
+        if not is_optional:
+            completed_before = self.engine.get_steps_by_status(mission_id, "completed")
+            outcome = "partial_success" if completed_before else "failed"
+            report = self.format_final_report(
+                mission_id, override_status="failed", override_outcome=outcome
+            )
+            self.engine.update_mission_report(mission_id, report, outcome=outcome)
         return self._failure_result(
             prepared,
             "execution_failed",
@@ -850,7 +1097,24 @@ class MissionExecutor:
                 verified=False,
             )
 
-    # -- inspection -------------------------------------------------------
+    def approve_step_by_position(
+        self,
+        mission_id: str,
+        position: int,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Approve a mission step identified by its 1-based position."""
+        mission = self.engine.get(mission_id)
+        if not mission:
+            return {"error": f"Mission {mission_id} not found."}
+        for step in mission.get("steps", []):
+            if step["position"] == position:
+                return self.approve_step(mission_id, step["id"], params=params)
+        return {
+            "error": f"Step {position} not found in mission {mission_id}."
+        }
+
+    # -- inspection & honest reporting ------------------------------------
 
     def mission_summary(self, mission_id: str) -> Optional[Dict[str, Any]]:
         """Return a human-readable summary of a mission's execution state."""
@@ -869,7 +1133,9 @@ class MissionExecutor:
         return {
             "id": mission["id"],
             "title": mission["title"],
+            "goal_text": mission.get("goal_text", ""),
             "status": mission["status"],
+            "outcome": mission.get("outcome", ""),
             "requires_approval": bool(mission.get("requires_approval")),
             "error": mission.get("error", ""),
             "total_steps": len(steps),
@@ -879,14 +1145,18 @@ class MissionExecutor:
             "running": len(running),
             "skipped": len(skipped),
             "blocked": len(blocked),
+            "final_report": mission.get("final_report", ""),
             "steps": [
                 {
                     "position": s["position"],
                     "title": s["title"],
                     "status": s["status"],
                     "skill": s.get("skill_name"),
+                    "depends_on": s.get("depends_on") or [],
+                    "is_optional": bool(s.get("is_optional", False)),
                     "result": s.get("result", ""),
                     "error": s.get("error", ""),
+                    "blocked_reason": s.get("blocked_reason", ""),
                     "retry_count": s.get("retry_count", 0),
                     "approval_status": s.get("approval_status", "pending"),
                     "verification_outcome": s.get("verification_outcome"),
@@ -894,3 +1164,131 @@ class MissionExecutor:
                 for s in steps
             ],
         }
+
+    def format_progress_report(self, mission_id: str) -> str:
+        """Return an honest, human-readable progress report for a mission."""
+        summary = self.mission_summary(mission_id)
+        if not summary:
+            return f"Mission {mission_id} not found."
+
+        lines = [
+            f"Mission: {summary['title']} (ID: {summary['id']})",
+        ]
+        if summary["goal_text"]:
+            lines.append(f"Goal: {summary['goal_text']}")
+        status_label = summary["status"]
+        if summary["outcome"] and summary["outcome"] != status_label:
+            status_label = f"{status_label} (outcome: {summary['outcome']})"
+        lines.append(f"Status: {status_label}")
+        lines.append(
+            f"Progress: {summary['completed']}/{summary['total_steps']} completed"
+            f" | {summary['failed']} failed"
+            f" | {summary['blocked']} blocked"
+            f" | {summary['skipped']} skipped"
+            f" | {summary['pending']} pending"
+        )
+
+        if summary["steps"]:
+            lines.append("Steps:")
+            for s in summary["steps"]:
+                tags = [s["status"]]
+                if s["verification_outcome"]:
+                    tags.append(f"verification={s['verification_outcome']}")
+                if s["depends_on"]:
+                    tags.append(f"depends_on={s['depends_on']}")
+                if s["is_optional"]:
+                    tags.append("optional")
+                if s["retry_count"]:
+                    tags.append(f"retries={s['retry_count']}")
+                lines.append(
+                    f"  {s['position']}. {s['title']} [{', '.join(tags)}]"
+                )
+                if s["result"]:
+                    lines.append(f"     Result: {s['result'][:200]}")
+                if s["error"]:
+                    lines.append(f"     Error: {s['error'][:200]}")
+                if s["blocked_reason"]:
+                    lines.append(f"     Blocked reason: {s['blocked_reason'][:200]}")
+
+        if summary["status"] == "waiting_for_approval":
+            lines.append(
+                "Action required: Review and explicitly approve the pending step to continue."
+            )
+        elif summary["status"] == "awaiting_clarification":
+            lines.append(
+                "Action required: Answer the clarifying questions so planning can finish."
+            )
+        elif summary["status"] == "paused":
+            lines.append(
+                "Action required: Resume this mission explicitly when ready."
+            )
+        elif summary["error"]:
+            lines.append(f"Note: {summary['error']}")
+
+        return "\n".join(lines)
+
+    def format_final_report(
+        self,
+        mission_id: str,
+        override_status: Optional[str] = None,
+        override_outcome: Optional[str] = None,
+    ) -> str:
+        """Build an honest final execution report for a mission."""
+        summary = self.mission_summary(mission_id)
+        if not summary:
+            return f"Mission {mission_id} not found."
+
+        status = override_status or summary["status"]
+        outcome = override_outcome or summary["outcome"] or status
+        lines = [
+            f"Final Report — {summary['title']} (ID: {summary['id']})",
+        ]
+        if summary["goal_text"]:
+            lines.append(f"Goal: {summary['goal_text']}")
+        lines.append(f"Outcome: {outcome} (status: {status})")
+
+        verified_count = sum(
+            1 for s in summary["steps"]
+            if s["status"] == "completed" and s["verification_outcome"] == "verified"
+        )
+        unverified_count = sum(
+            1 for s in summary["steps"]
+            if s["status"] == "completed" and s["verification_outcome"] != "verified"
+        )
+        lines.append(
+            f"Completed & verified: {verified_count} | "
+            f"Completed (unverified): {unverified_count} | "
+            f"Failed: {summary['failed']} | "
+            f"Blocked: {summary['blocked']} | "
+            f"Skipped: {summary['skipped']} | "
+            f"Remaining pending: {summary['pending']}"
+        )
+
+        approval_pending = [
+            s for s in summary["steps"]
+            if s["status"] == "pending" and s["approval_status"] != "approved"
+        ]
+        if status == "waiting_for_approval" and approval_pending:
+            lines.append(
+                f"Awaiting approval for step(s): "
+                f"{', '.join(str(s['position']) for s in approval_pending)}."
+            )
+
+        for s in summary["steps"]:
+            v_label = s["verification_outcome"] or "none"
+            lines.append(
+                f"- Step {s['position']}: {s['title']} — "
+                f"{s['status']} (verification: {v_label})"
+            )
+            if s["error"]:
+                lines.append(f"  Error: {s['error'][:200]}")
+            if s["blocked_reason"]:
+                lines.append(f"  Blocked: {s['blocked_reason'][:200]}")
+
+        remaining = summary["pending"] + summary["blocked"] + summary["running"]
+        if remaining:
+            lines.append(f"Remaining work: {remaining} step(s) incomplete.")
+        else:
+            lines.append("Remaining work: none.")
+
+        return "\n".join(lines)

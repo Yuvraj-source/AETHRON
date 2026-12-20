@@ -12,6 +12,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from core.intelligence.skills.base import Skill, SkillResult
+from core.intelligence.skills.registry import SkillRegistry
 
 from core.system_control import (
     APPS,
