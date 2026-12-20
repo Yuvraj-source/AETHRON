@@ -1,0 +1,349 @@
+﻿"""Voice engine for AETHRON text-to-speech playback.
+
+Renders Core-produced text to speech through the existing Piper TTS
+integration when available, with a pyttsx3 (Windows SAPI5) fallback so
+voice output works without the Piper binary.
+
+Identity, personality, memory, context, safety, and provider selection
+remain owned by AETHRON Core; this engine only renders text to speech.
+
+Two voice modes are supported:
+
+* ``STANDARD`` - natural, clear, comfortable conversational voice.
+* ``COMMAND``  - deeper, slower, more powerful delivery.
+
+Voice mode affects speech output only; it does not change AETHRON's
+identity, intelligence, memory, or permissions.
+"""
+
+from __future__ import annotations
+
+import enum
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+try:
+    import sounddevice as sd
+    import soundfile as sf
+    import numpy as np
+
+    from pedalboard import (
+        Pedalboard,
+        HighpassFilter,
+        LowpassFilter,
+        Distortion,
+        Compressor,
+        Reverb,
+    )
+
+    _AUDIO_DEPS_AVAILABLE = True
+except Exception:  # pragma: no cover - environment-dependent
+    sd = None
+    sf = None
+    np = None
+    Pedalboard = HighpassFilter = LowpassFilter = Distortion = Compressor = Reverb = None
+    _AUDIO_DEPS_AVAILABLE = False
+
+try:
+    import pyttsx3
+
+    _TTS_DEPS_AVAILABLE = True
+except Exception:  # pragma: no cover - environment-dependent
+    pyttsx3 = None
+    _TTS_DEPS_AVAILABLE = False
+
+from core.audio.audio_manager import open_input_stream
+
+BASE_DIR = Path(__file__).resolve().parent
+VOICE_DIR = BASE_DIR / "voices"
+
+VOICE_MODEL = VOICE_DIR / "en_US-ryan-medium.onnx"
+VOICE_LENGTH_SCALE = "1.15"
+
+# Initial interruption detection settings (Piper playback path).
+INTERRUPT_RMS_THRESHOLD = 0.018
+INTERRUPT_BLOCKS_REQUIRED = 2
+INTERRUPT_BLOCK_SIZE = 4000
+
+
+class VoiceMode(str, enum.Enum):
+    STANDARD = "standard"
+    COMMAND = "command"
+
+
+# pyttsx3 voice configuration per mode. SAPI5 on Windows does not expose
+# pitch, so mode distinction is delivered through rate + voice selection.
+_VOICE_CONFIG = {
+    VoiceMode.STANDARD: {
+        "rate": 180,
+        "voice_hint": "zira",  # clear, conversational female voice
+    },
+    VoiceMode.COMMAND: {
+        "rate": 145,
+        "voice_hint": "david",  # deeper, powerful male voice
+    },
+}
+
+_current_mode = VoiceMode.STANDARD
+_engine_lock = threading.Lock()   # protects _tts_engine creation
+_speak_lock = threading.Lock()    # serializes utterances
+_stop_event = threading.Event()
+_tts_engine = None
+
+
+def get_current_voice() -> str:
+    """Return the active voice mode name (``"standard"`` or ``"command"``)."""
+    return _current_mode.value
+
+
+def set_voice_mode(mode) -> None:
+    """Set the active voice mode.
+
+    ``mode`` may be a :class:`VoiceMode` or a case-insensitive string.
+    """
+    global _current_mode
+    if isinstance(mode, str):
+        mode = VoiceMode(mode.lower())
+    _current_mode = mode
+
+
+def stop() -> None:
+    """Request cancellation of the current utterance.
+
+    Safe to call from another thread. Does not initialize a TTS engine;
+    only an already-created engine is stopped. The next :func:`speak` call
+    clears the request.
+    """
+    _stop_event.set()
+    with _engine_lock:
+        eng = _tts_engine
+        if eng is not None:
+            try:
+                eng.stop()
+            except Exception:
+                pass
+
+
+def _get_tts_engine():
+    global _tts_engine
+    if not _TTS_DEPS_AVAILABLE or pyttsx3 is None:
+        return None
+    with _engine_lock:
+        if _tts_engine is None:
+            _tts_engine = pyttsx3.init()
+        return _tts_engine
+
+
+def _apply_mode(eng, mode: VoiceMode) -> None:
+    """Apply rate and voice selection for the given mode."""
+    cfg = _VOICE_CONFIG[mode]
+    eng.setProperty("rate", cfg["rate"])
+    try:
+        voices = eng.getProperty("voices") or []
+    except Exception:
+        voices = []
+    hint = cfg["voice_hint"]
+    for v in voices:
+        name = (getattr(v, "name", "") or "").lower()
+        vid = (getattr(v, "id", "") or "").lower()
+        if hint in name or hint in vid:
+            try:
+                eng.setProperty("voice", v.id)
+            except Exception:
+                pass
+            break
+
+
+def _piper_available() -> bool:
+    """Return True when the Piper TTS binary is on PATH."""
+    try:
+        subprocess.run(
+            ["piper", "--help"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return True
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def _process_audio(audio, sample_rate):
+    if not _AUDIO_DEPS_AVAILABLE:
+        return audio
+
+    if audio.ndim == 1:
+        audio = audio.reshape(-1, 1)
+
+    board = Pedalboard(
+        [
+            HighpassFilter(cutoff_frequency_hz=65),
+            LowpassFilter(cutoff_frequency_hz=11000),
+            Distortion(drive_db=4),
+            Compressor(
+                threshold_db=-20,
+                ratio=3,
+                attack_ms=10,
+                release_ms=120,
+            ),
+            Reverb(
+                room_size=0.25,
+                damping=0.6,
+                wet_level=0.10,
+                dry_level=0.90,
+            ),
+        ]
+    )
+
+    audio = board(audio.T, sample_rate).T
+    return np.clip(audio, -1.0, 1.0)
+
+
+def _play_with_interruption(audio, sample_rate):
+    if not _AUDIO_DEPS_AVAILABLE or sd is None:
+        print(
+            "AETHRON: Audio playback dependencies unavailable; skipping playback."
+        )
+        return False
+
+    audio_queue = __import__("queue").Queue(maxsize=32)
+
+    def microphone_callback(indata, frames, time_info, status):
+        try:
+            audio_queue.put_nowait(bytes(indata))
+        except Exception:
+            pass
+
+    interrupted = False
+    consecutive_speech_blocks = 0
+
+    with open_input_stream(
+        blocksize=INTERRUPT_BLOCK_SIZE,
+        callback=microphone_callback,
+    ):
+        print("AETHRON speaking [%s]..." % _current_mode.value.upper())
+        print("AETHRON: Voice interruption monitoring active.")
+
+        sd.play(audio, sample_rate, blocking=False)
+        playback_stream = sd.get_stream()
+
+        try:
+            while playback_stream is not None and playback_stream.active:
+                if _stop_event.is_set():
+                    interrupted = True
+                    print("\nAETHRON: Playback cancelled.")
+                    sd.stop()
+                    break
+                try:
+                    block = audio_queue.get(timeout=0.1)
+                except Exception:
+                    continue
+
+                samples = (
+                    np.frombuffer(block, dtype=np.int16)
+                    .astype(np.float32) / 32768.0
+                )
+
+                if samples.size == 0:
+                    continue
+
+                rms = float(np.sqrt(np.mean(samples ** 2)))
+
+                if rms >= INTERRUPT_RMS_THRESHOLD:
+                    consecutive_speech_blocks += 1
+                else:
+                    consecutive_speech_blocks = 0
+
+                if consecutive_speech_blocks >= INTERRUPT_BLOCKS_REQUIRED:
+                    interrupted = True
+                    print("\nAETHRON: Voice interruption detected.")
+                    sd.stop()
+                    break
+
+            if not interrupted:
+                sd.wait()
+
+        except Exception:
+            sd.stop()
+            raise
+
+    return interrupted
+
+
+def speak(text, mode=None) -> bool:
+    """Speak ``text`` using the active (or supplied) voice mode.
+
+    Returns True when the utterance was delivered, False when TTS could
+    not run (no backend, missing model, empty text, or cancelled).
+
+    The pyttsx3 (Windows SAPI5) backend is used first because it needs no
+    external binary; the existing Piper integration is kept as a fallback
+    to preserve the original architecture.
+    """
+    if not text or not text.strip():
+        return False
+
+    mode = VoiceMode(mode) if mode is not None else _current_mode
+    _stop_event.clear()
+
+    with _speak_lock:
+        # --- Primary backend: pyttsx3 (Windows SAPI5, no external binary) ---
+        if _TTS_DEPS_AVAILABLE:
+            eng = _get_tts_engine()
+            if eng is not None:
+                try:
+                    _apply_mode(eng, mode)
+                    eng.say(text.strip())
+                    eng.runAndWait()
+                    return not _stop_event.is_set()
+                except Exception:
+                    # Fall through to Piper.
+                    pass
+
+        # --- Fallback backend: existing Piper TTS integration ---
+        if (
+            _AUDIO_DEPS_AVAILABLE
+            and VOICE_MODEL.exists()
+            and _piper_available()
+        ):
+            try:
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    raw_file = Path(temp_dir) / "speech.wav"
+
+                    subprocess.run(
+                        [
+                            "piper",
+                            "--model", str(VOICE_MODEL),
+                            "--length_scale", VOICE_LENGTH_SCALE,
+                            "--output_file", str(raw_file),
+                        ],
+                        input=text.strip(),
+                        text=True,
+                        check=True,
+                        capture_output=True,
+                    )
+
+                    audio, sample_rate = sf.read(
+                        raw_file,
+                        dtype="float32",
+                    )
+
+                    audio = _process_audio(audio, sample_rate)
+
+                    return _play_with_interruption(audio, sample_rate)
+            except Exception:
+                pass
+
+        print(
+            "[TTS skipped] No TTS backend available "
+            "(pyttsx3/Piper)."
+        )
+        return False
+
+
+if __name__ == "__main__":
+    speak("I am AETHRON. Core systems online.")

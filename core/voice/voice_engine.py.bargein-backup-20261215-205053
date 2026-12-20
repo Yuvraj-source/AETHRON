@@ -1,0 +1,89 @@
+import subprocess
+import tempfile
+from pathlib import Path
+
+import sounddevice as sd
+import soundfile as sf
+import numpy as np
+
+from pedalboard import (
+    Pedalboard,
+    HighpassFilter,
+    LowpassFilter,
+    Distortion,
+    Compressor,
+    Reverb,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+VOICE_DIR = BASE_DIR / "voices"
+
+VOICE_MODEL = VOICE_DIR / "en_US-ryan-medium.onnx"
+VOICE_LENGTH_SCALE = "1.15"
+
+
+def get_current_voice():
+    return "COMMAND"
+
+
+def speak(text):
+    if not text or not text.strip():
+        return
+
+    if not VOICE_MODEL.exists():
+        raise FileNotFoundError(
+            f"COMMAND voice model missing: {VOICE_MODEL}"
+        )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        raw_file = Path(temp_dir) / "speech.wav"
+
+        subprocess.run(
+            [
+                "piper",
+                "--model", str(VOICE_MODEL),
+                "--length_scale", VOICE_LENGTH_SCALE,
+                "--output_file", str(raw_file),
+            ],
+            input=text,
+            text=True,
+            check=True,
+            capture_output=True,
+        )
+
+        audio, sample_rate = sf.read(
+            raw_file,
+            dtype="float32"
+        )
+
+        if audio.ndim == 1:
+            audio = audio.reshape(-1, 1)
+
+        board = Pedalboard([
+            HighpassFilter(cutoff_frequency_hz=65),
+            LowpassFilter(cutoff_frequency_hz=11000),
+            Distortion(drive_db=4),
+            Compressor(
+                threshold_db=-20,
+                ratio=3,
+                attack_ms=10,
+                release_ms=120,
+            ),
+            Reverb(
+                room_size=0.25,
+                damping=0.6,
+                wet_level=0.10,
+                dry_level=0.90,
+            ),
+        ])
+
+        audio = board(audio.T, sample_rate).T
+        audio = np.clip(audio, -1.0, 1.0)
+
+        print("AETHRON speaking [COMMAND]...")
+        sd.play(audio, sample_rate)
+        sd.wait()
+
+
+if __name__ == "__main__":
+    speak("I am AETHRON. Core systems online.")

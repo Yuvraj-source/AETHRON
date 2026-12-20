@@ -1,0 +1,76 @@
+﻿import json
+import queue
+import time
+from pathlib import Path
+
+import sounddevice as sd
+from vosk import Model, KaldiRecognizer
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+MODEL_PATH = BASE_DIR / "core" / "voice" / "models" / "vosk-model"
+
+SAMPLE_RATE = 16000
+MICROPHONE_ID = 1
+BLOCK_SIZE = 4000
+LISTEN_TIMEOUT = 15
+
+print("AETHRON: Loading speech recognition model...")
+model = Model(str(MODEL_PATH))
+print("AETHRON: Speech recognition ready.")
+
+
+def listen_once(timeout=LISTEN_TIMEOUT):
+    audio_queue = queue.Queue()
+    recognizer = KaldiRecognizer(model, SAMPLE_RATE)
+
+    def audio_callback(indata, frames, time_info, status):
+        if status:
+            print("Audio status:", status)
+
+        audio_queue.put(bytes(indata))
+
+    print("\nAETHRON: Listening...")
+    start_time = time.monotonic()
+
+    with sd.RawInputStream(
+        samplerate=SAMPLE_RATE,
+        blocksize=BLOCK_SIZE,
+        device=MICROPHONE_ID,
+        dtype="int16",
+        channels=1,
+        callback=audio_callback,
+    ):
+        while time.monotonic() - start_time < timeout:
+            try:
+                audio_data = audio_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            if recognizer.AcceptWaveform(audio_data):
+                result = json.loads(recognizer.Result())
+                recognised_text = result.get("text", "").strip()
+
+                if recognised_text:
+                    print("YOU:", recognised_text)
+                    return recognised_text
+
+        # Recover words that Vosk has not yet finalised.
+        final_result = json.loads(recognizer.FinalResult())
+        recognised_text = final_result.get("text", "").strip()
+
+        if recognised_text:
+            print("YOU (final):", recognised_text)
+            return recognised_text
+
+    print("AETHRON: No complete speech detected.")
+    return ""
+
+
+if __name__ == "__main__":
+    try:
+        while True:
+            text = listen_once()
+            if text:
+                print("Recognised:", text)
+    except KeyboardInterrupt:
+        print("\nAETHRON: Listening stopped.")

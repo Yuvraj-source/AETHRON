@@ -1,0 +1,44 @@
+# Python virtual environments
+.venv/
+venv/
+
+# Python caches and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets, environment files, and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime logs and temporary files
+logs/*
+*.log
+*.tmp
+*.temp
+
+# SQLite databases and runtime user data (never deleted; kept local)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Downloaded ML/voice models and generated audio artifacts
+models/
+core/voice/models/
+core/voice/voices/
+*.wav
+
+# IDE and OS metadata
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

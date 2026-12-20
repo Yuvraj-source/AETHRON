@@ -1,0 +1,76 @@
+﻿import json
+import queue
+import re
+import time
+from collections import deque
+from pathlib import Path
+
+import sounddevice as sd
+from vosk import Model, KaldiRecognizer
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+MODEL_PATH = BASE_DIR / "core" / "voice" / "models" / "vosk-model"
+
+SAMPLE_RATE = 16000
+MICROPHONE_ID = 21
+BLOCK_SIZE = 4000
+
+_model = None
+
+
+def normalise(text):
+    return re.sub(r"[^a-z\s]", "", text.lower()).strip()
+
+
+def wait_for_wake_word():
+    global _model
+
+    if _model is None:
+        print("AETHRON: Loading wake detection model...")
+        _model = Model(str(MODEL_PATH))
+
+    recognizer = KaldiRecognizer(_model, SAMPLE_RATE)
+    audio_queue = queue.Queue(maxsize=10)
+    recent_words = deque(maxlen=8)
+
+    def audio_callback(indata, frames, time_info, status):
+        try:
+            audio_queue.put_nowait(bytes(indata))
+        except queue.Full:
+            pass
+
+    print('\nAETHRON STANDBY | Say "Hey, wake up"')
+
+    with sd.RawInputStream(
+        samplerate=SAMPLE_RATE,
+        blocksize=BLOCK_SIZE,
+        device=MICROPHONE_ID,
+        dtype="int16",
+        channels=1,
+        callback=audio_callback,
+    ):
+        while True:
+            audio = audio_queue.get()
+
+            if recognizer.AcceptWaveform(audio):
+                result = json.loads(recognizer.Result())
+                heard = normalise(result.get("text", ""))
+
+                if not heard:
+                    continue
+
+                print("HEARD:", heard)
+                recent_words.extend(heard.split())
+
+                if "hey wake up" in " ".join(recent_words):
+                    print("\n>>> AETHRON ACTIVATED <<<")
+                    recent_words.clear()
+                    return
+
+
+if __name__ == "__main__":
+    try:
+        while True:
+            wait_for_wake_word()
+    except KeyboardInterrupt:
+        print("\nAETHRON standby stopped.")
