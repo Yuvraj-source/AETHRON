@@ -89,6 +89,12 @@ class OllamaProviderInitTests(unittest.TestCase):
         provider = OllamaProvider()
         self.assertIn(AIProviderCapability.CHAT, provider.capabilities)
         self.assertIn(AIProviderCapability.JSON_OUTPUT, provider.capabilities)
+        self.assertNotIn(AIProviderCapability.MISSION_PLANNING, provider.capabilities)
+
+    def test_plan_mission_raises_capability_error(self):
+        provider = OllamaProvider()
+        with self.assertRaises(ProviderCapabilityError):
+            provider.plan_mission("plan something")
 
     def test_repr(self):
         provider = OllamaProvider(model="llama3.2:3b")

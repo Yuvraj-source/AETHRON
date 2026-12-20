@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from core.intelligence.safety import DEFAULT_SAFETY_POLICY, SafetyPolicy, _params_hash
 from core.intelligence.skills.base import SkillResult
+from core.intelligence.skills.builtin import register_builtin_skills
 from core.intelligence.skills.registry import SkillRegistry
 from core.missions.mission_engine import MissionEngine
 from core.missions.mission_store import (
@@ -77,13 +78,16 @@ def _extract_volume_action(text: str) -> Optional[str]:
 
 
 def _match_skill(step_title: str, step_description: str) -> Optional[str]:
-    """Match a step to a registered skill by keyword analysis."""
+    """Match a step to a registered skill using word-boundary keywords."""
     text = f"{step_title} {step_description}".lower()
     best_skill = None
     best_score = 0
 
     for skill_name, keywords in _SKILL_KEYWORD_MAP.items():
-        score = sum(1 for kw in keywords if kw in text)
+        score = sum(
+            1 for kw in keywords
+            if re.search(rf"\b{re.escape(kw)}\b", text)
+        )
         if score > best_score:
             best_score = score
             best_skill = skill_name
@@ -160,7 +164,9 @@ class MissionExecutor:
     ) -> None:
         self.engine = engine or MissionEngine()
         self.safety = safety or DEFAULT_SAFETY_POLICY
-        self.registry = registry or SkillRegistry()
+        self.registry = (
+            registry if registry is not None else register_builtin_skills()
+        )
         self.provider = provider
 
     # -- public execution API ---------------------------------------------
@@ -332,7 +338,10 @@ class MissionExecutor:
         if not skill_name or not self.registry.has(skill_name):
             message = f"Skill {skill_name!r} is not registered."
             if mission and mission["status"] not in {"completed", "cancelled"}:
-                self.engine.fail_step(step["id"], message)
+                self.engine.fail_step(
+                    step["id"], message,
+                    verification_outcome="skill_not_registered",
+                )
             return self._failure_result(
                 step,
                 "skill_not_registered",
@@ -342,7 +351,9 @@ class MissionExecutor:
             )
         message = f"Safety denied: {evaluation['reason']}"
         if mission and mission["status"] not in {"completed", "cancelled"}:
-            self.engine.fail_step(step["id"], message)
+            self.engine.fail_step(
+                step["id"], message, verification_outcome="safety_denied"
+            )
         return self._failure_result(
             step,
             "safety_denied",
@@ -491,10 +502,26 @@ class MissionExecutor:
                         max_steps: Optional[int] = None) -> Dict[str, Any]:
         """Execute all pending steps for ``mission_id``.
 
-        Stops when all steps are complete, approval is required, or
-        ``max_steps`` is reached.
+        Stops when all steps are complete, approval is required, the mission
+        is paused/cancelled/blocked/failed, an error occurs, or ``max_steps``
+        is reached.
         """
+        stop_statuses = {
+            "error",
+            "waiting_for_approval",
+            "completed",
+            "partial_success",
+            "blocked",
+            "paused",
+            "cancelled",
+            "failed",
+        }
+        mission = self.engine.get(mission_id)
+        total_steps = len(mission.get("steps", [])) if mission else 0
+        safety_cap = max(20, total_steps * (MAX_STEP_RETRIES + 3) + 5)
+
         steps_executed = 0
+        iterations = 0
         while True:
             if max_steps is not None and steps_executed >= max_steps:
                 return {
@@ -502,11 +529,21 @@ class MissionExecutor:
                     "message": f"Max steps ({max_steps}) reached.",
                     "steps_executed": steps_executed,
                 }
+            if iterations >= safety_cap:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"Execution stopped: reached safety iteration limit "
+                        f"({safety_cap}) without completing mission."
+                    ),
+                    "steps_executed": steps_executed,
+                }
 
             result = self.execute_next_step(mission_id)
+            iterations += 1
             status = result.get("status")
 
-            if status in ("error", "waiting_for_approval", "completed", "failed"):
+            if status in stop_statuses or (status is None and "error" in result):
                 result["steps_executed"] = steps_executed
                 return result
 
@@ -707,7 +744,9 @@ class MissionExecutor:
         # Successful execution and successful verification are distinct:
         # a step is only completed when both are true.
         if result.success and result.verified:
-            self.engine.complete_step(step_id, result.output)
+            self.engine.complete_step(
+                step_id, result.output, verification_outcome="verified"
+            )
             mission = self.engine.get(mission_id)
             return {
                 "status": "completed",
@@ -715,6 +754,7 @@ class MissionExecutor:
                 "position": position,
                 "skill": skill_name,
                 "output": result.output,
+                "verification_outcome": "verified",
                 "message": (
                     f"Step {position} ({skill_name}) completed: "
                     f"{result.output}"
@@ -728,7 +768,9 @@ class MissionExecutor:
                 f"Step {position} ({skill_name}) executed but verification "
                 f"failed: {detail}"
             )
-            self.engine.fail_step(step_id, message)
+            self.engine.fail_step(
+                step_id, message, verification_outcome="unverified"
+            )
             return self._failure_result(
                 prepared,
                 "verification_failed",
@@ -769,7 +811,11 @@ class MissionExecutor:
             f"Step {position} ({skill_name}) failed: "
             f"{result.error or 'unknown error'}"
         )
-        self.engine.fail_step(step_id, result.error or "Execution failed.")
+        self.engine.fail_step(
+            step_id,
+            result.error or "Execution failed.",
+            verification_outcome="failed",
+        )
         return self._failure_result(
             prepared,
             "execution_failed",
@@ -817,6 +863,8 @@ class MissionExecutor:
         failed = [s for s in steps if s["status"] == "failed"]
         pending = [s for s in steps if s["status"] == "pending"]
         running = [s for s in steps if s["status"] == "running"]
+        skipped = [s for s in steps if s["status"] == "skipped"]
+        blocked = [s for s in steps if s["status"] == "blocked"]
 
         return {
             "id": mission["id"],
@@ -829,6 +877,8 @@ class MissionExecutor:
             "failed": len(failed),
             "pending": len(pending),
             "running": len(running),
+            "skipped": len(skipped),
+            "blocked": len(blocked),
             "steps": [
                 {
                     "position": s["position"],

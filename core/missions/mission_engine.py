@@ -31,11 +31,15 @@ class MissionEngine:
     def start_step(self, step_id):
         return self.store.start_step(step_id)
 
-    def complete_step(self, step_id, result=""):
-        return self.store.finish_step(step_id, result)
+    def complete_step(self, step_id, result="", verification_outcome=None):
+        return self.store.finish_step(
+            step_id, result, verification_outcome=verification_outcome
+        )
 
-    def fail_step(self, step_id, error):
-        return self.store.fail_step(step_id, error)
+    def fail_step(self, step_id, error, verification_outcome=None):
+        return self.store.fail_step(
+            step_id, error, verification_outcome=verification_outcome
+        )
 
     def recover(self):
         return self.store.recover_interrupted()

@@ -228,6 +228,19 @@ class MissionStore:
                         "Mission requires approval; wait for approval "
                         "before starting."
                     )
+                unapproved = db.execute("""
+                    SELECT position FROM mission_steps
+                    WHERE mission_id = ?
+                      AND status IN ('pending', 'failed')
+                      AND requires_approval = 1
+                      AND approval_status != 'approved'
+                    ORDER BY position LIMIT 1
+                """, (mission_id,)).fetchone()
+                if unapproved:
+                    raise ValueError(
+                        f"Step {unapproved['position']} requires explicit "
+                        "approval before starting."
+                    )
             else:
                 if status not in {
                     "queued",
@@ -270,7 +283,7 @@ class MissionStore:
                 WHERE id = ?
             """, (now(), step_id))
 
-    def finish_step(self, step_id, result=""):
+    def finish_step(self, step_id, result="", verification_outcome=None):
         with self.connect() as db:
             step = db.execute("""
                 SELECT * FROM mission_steps WHERE id = ?
@@ -287,12 +300,19 @@ class MissionStore:
             if not mission or mission["status"] != "running":
                 raise ValueError("Mission must be running to complete a step.")
 
+            now_ts = now()
             db.execute("""
                 UPDATE mission_steps
                 SET status = 'completed', result = ?, error = '',
+                    verification_outcome = ?,
                     updated_at = ?
                 WHERE id = ?
-            """, (str(result), now(), step_id))
+            """, (
+                str(result),
+                verification_outcome,
+                now_ts,
+                step_id,
+            ))
 
             remaining = db.execute("""
                 SELECT COUNT(*) FROM mission_steps
@@ -300,9 +320,14 @@ class MissionStore:
             """, (step["mission_id"],)).fetchone()[0]
 
             if remaining == 0:
-                self._set_mission_status(db, step["mission_id"], "completed")
+                db.execute("""
+                    UPDATE missions
+                    SET status = 'completed', error = '',
+                        completed_at = ?, updated_at = ?
+                    WHERE id = ?
+                """, (now_ts, now_ts, step["mission_id"]))
 
-    def fail_step(self, step_id, error):
+    def fail_step(self, step_id, error, verification_outcome=None):
         with self.connect() as db:
             step = db.execute("""
                 SELECT mission_id FROM mission_steps WHERE id = ?
@@ -327,9 +352,11 @@ class MissionStore:
 
             db.execute("""
                 UPDATE mission_steps
-                SET status = 'failed', error = ?, updated_at = ?
+                SET status = 'failed', error = ?,
+                    verification_outcome = ?,
+                    updated_at = ?
                 WHERE id = ?
-            """, (str(error), now(), step_id))
+            """, (str(error), verification_outcome, now(), step_id))
             self._set_mission_status(
                 db, step["mission_id"], "failed", str(error)
             )

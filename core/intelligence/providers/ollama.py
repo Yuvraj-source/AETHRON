@@ -19,6 +19,7 @@ from core.intelligence.providers.base import (
     AIResponse,
     AIProvider,
     AIProviderCapability,
+    ProviderCapabilityError,
     ProviderError,
     ProviderUnavailableError,
 )
@@ -53,7 +54,6 @@ class OllamaProvider(AIProvider):
         return {
             AIProviderCapability.CHAT,
             AIProviderCapability.MEMORY_EXTRACTION,
-            AIProviderCapability.MISSION_PLANNING,
             AIProviderCapability.JSON_OUTPUT,
         }
 
