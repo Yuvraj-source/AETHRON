@@ -10,15 +10,112 @@ from pathlib import Path
 DEFAULT_DB = Path(__file__).resolve().parents[2] / "data" / "aethron_missions.db"
 
 MISSION_STATUSES = {
-    "queued", "planned", "waiting_for_approval", "running", "paused",
-    "completed", "failed", "cancelled"
+    "queued", "planned", "awaiting_clarification", "waiting_for_approval",
+    "running", "paused", "blocked", "completed", "partial_success",
+    "failed", "cancelled"
 }
-STEP_STATUSES = {"pending", "running", "completed", "failed", "skipped"}
+TERMINAL_MISSION_STATUSES = {
+    "completed", "partial_success", "failed", "cancelled"
+}
+ACTIVE_MISSION_STATUSES = {
+    "queued", "planned", "awaiting_clarification", "waiting_for_approval",
+    "running", "paused", "blocked"
+}
+ATTENTION_MISSION_STATUSES = {
+    "awaiting_clarification", "waiting_for_approval", "paused",
+    "blocked", "failed"
+}
+STEP_STATUSES = {
+    "pending", "running", "completed", "failed", "skipped", "blocked"
+}
 STEP_APPROVAL_STATUSES = {"pending", "approved", "denied"}
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def validate_dependencies(steps):
+    """Validate per-step ``depends_on`` references (1-based positions).
+
+    Returns a list of normalized dependency lists (one per step) or raises
+    ``ValueError`` on unknown references, self-dependencies, invalid types,
+    or dependency cycles.
+    """
+    if not isinstance(steps, list):
+        raise ValueError("Steps must be a list.")
+
+    count = len(steps)
+    normalized = []
+
+    for idx, raw_step in enumerate(steps, start=1):
+        if isinstance(raw_step, str):
+            deps_raw = None
+        elif isinstance(raw_step, dict):
+            deps_raw = raw_step.get("depends_on")
+        else:
+            raise ValueError(f"Step {idx} must be a dict or string.")
+
+        if deps_raw is None or deps_raw == []:
+            normalized.append([])
+            continue
+
+        if not isinstance(deps_raw, (list, tuple)):
+            raise ValueError(
+                f"Step {idx} depends_on must be a list of step positions."
+            )
+
+        clean = []
+        seen = set()
+        for dep in deps_raw:
+            if isinstance(dep, bool) or not isinstance(dep, int):
+                raise ValueError(
+                    f"Step {idx} dependency {dep!r} must be an integer "
+                    "step position."
+                )
+            if dep == idx:
+                raise ValueError(f"Step {idx} cannot depend on itself.")
+            if dep < 1 or dep > count:
+                raise ValueError(
+                    f"Step {idx} depends on nonexistent step {dep}."
+                )
+            if dep not in seen:
+                seen.add(dep)
+                clean.append(dep)
+        normalized.append(sorted(clean))
+
+    # Cycle detection via Kahn's algorithm.
+    in_degree = {i: len(normalized[i - 1]) for i in range(1, count + 1)}
+    dependents = {i: [] for i in range(1, count + 1)}
+    for i in range(1, count + 1):
+        for dep in normalized[i - 1]:
+            dependents[dep].append(i)
+
+    queue = [i for i in range(1, count + 1) if in_degree[i] == 0]
+    visited = 0
+    while queue:
+        node = queue.pop(0)
+        visited += 1
+        for nxt in dependents[node]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if visited != count:
+        raise ValueError("Mission step dependencies contain a cycle.")
+
+    return normalized
+
+
+def _parse_json_field(raw, default):
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (list, dict)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
 
 
 class MissionStore:
@@ -76,6 +173,21 @@ class MissionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_step_mission
                 ON mission_steps(mission_id, position);
+
+                CREATE TABLE IF NOT EXISTS mission_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    mission_id TEXT NOT NULL,
+                    step_id TEXT,
+                    event_type TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT 'core',
+                    detail TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(mission_id) REFERENCES missions(id)
+                        ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_mission_events_mission
+                ON mission_events(mission_id, id);
             """)
 
             # Additive migration: preserve existing step records.
@@ -94,6 +206,9 @@ class MissionStore:
                 "approval_status": "TEXT NOT NULL DEFAULT 'pending'",
                 "approval_params_hash": "TEXT",
                 "approved_at": "TEXT",
+                "depends_on": "TEXT",
+                "blocked_reason": "TEXT NOT NULL DEFAULT ''",
+                "is_optional": "INTEGER NOT NULL DEFAULT 0",
             }
 
             for column, definition in step_migrations.items():
@@ -114,6 +229,11 @@ class MissionStore:
                 "planned_at": "TEXT",
                 "started_at": "TEXT",
                 "completed_at": "TEXT",
+                "goal_text": "TEXT NOT NULL DEFAULT ''",
+                "clarification_state": "TEXT",
+                "final_report": "TEXT NOT NULL DEFAULT ''",
+                "outcome": "TEXT NOT NULL DEFAULT ''",
+                "source": "TEXT NOT NULL DEFAULT 'manual'",
             }
 
             for column, definition in mission_migrations.items():
@@ -122,27 +242,76 @@ class MissionStore:
                         f"ALTER TABLE missions ADD COLUMN {column} {definition}"
                     )
 
+    def _record_event_tx(self, db, mission_id, event_type, step_id=None,
+                         actor="core", detail=""):
+        if isinstance(detail, (dict, list)):
+            detail_str = json.dumps(detail, sort_keys=True, default=str)
+        else:
+            detail_str = str(detail or "")
+        db.execute("""
+            INSERT INTO mission_events
+            (mission_id, step_id, event_type, actor, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (mission_id, step_id, str(event_type), str(actor),
+              detail_str[:4000], now()))
+
+    def record_event(self, mission_id, event_type, step_id=None,
+                     actor="core", detail=""):
+        """Append an audit event to ``mission_events``."""
+        with self.connect() as db:
+            self._record_event_tx(
+                db, mission_id, event_type, step_id=step_id,
+                actor=actor, detail=detail,
+            )
+
+    def get_mission_events(self, mission_id, limit=100):
+        """Return audit events for ``mission_id``, oldest first."""
+        limit = max(1, min(int(limit), 500))
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT * FROM mission_events
+                WHERE mission_id = ?
+                ORDER BY id ASC
+                LIMIT ?
+            """, (mission_id, limit)).fetchall()
+            return [dict(row) for row in rows]
+
     def create_mission(self, title, description="", steps=None,
-                       requires_approval=False):
+                       requires_approval=False, goal_text="",
+                       source="manual", clarification_state=None,
+                       status="queued"):
         title = str(title).strip()
         if not title:
             raise ValueError("Mission title cannot be empty.")
+
+        if status not in MISSION_STATUSES:
+            raise ValueError(f"Invalid mission status: {status}")
 
         steps = steps or []
         if not isinstance(steps, list):
             raise ValueError("Steps must be a list.")
 
+        dep_lists = validate_dependencies(steps)
+
         mission_id = str(uuid.uuid4())
         timestamp = now()
+        clarification_json = (
+            json.dumps(clarification_state)
+            if clarification_state is not None
+            else None
+        )
 
         with self.connect() as db:
             db.execute("""
                 INSERT INTO missions
                 (id, title, description, status, requires_approval,
+                 goal_text, source, clarification_state,
                  created_at, updated_at)
-                VALUES (?, ?, ?, 'queued', ?, ?, ?)
-            """, (mission_id, title, str(description),
-                  int(bool(requires_approval)), timestamp, timestamp))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (mission_id, title, str(description), status,
+                  int(bool(requires_approval)), str(goal_text or ""),
+                  str(source or "manual"), clarification_json,
+                  timestamp, timestamp))
 
             for position, step in enumerate(steps, start=1):
                 if isinstance(step, str):
@@ -152,20 +321,65 @@ class MissionStore:
                 ).strip():
                     raise ValueError("Every step needs a title.")
 
+                deps = dep_lists[position - 1]
+                deps_json = json.dumps(deps) if deps else None
+                input_params = step.get("input_params")
+                params_json = (
+                    json.dumps(input_params)
+                    if input_params is not None
+                    else None
+                )
+                skill_name = step.get("skill_name")
+                is_optional = int(bool(step.get("is_optional", False)))
+
                 db.execute("""
                     INSERT INTO mission_steps
                     (id, mission_id, position, title, description,
-                     status, requires_approval, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                     status, requires_approval, skill_name, input_params,
+                     depends_on, is_optional, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
                 """, (
                     str(uuid.uuid4()), mission_id, position,
                     str(step["title"]).strip(),
                     str(step.get("description", "")),
                     int(bool(step.get("requires_approval", False))),
+                    skill_name,
+                    params_json,
+                    deps_json,
+                    is_optional,
                     timestamp
                 ))
 
+            self._record_event_tx(
+                db, mission_id, "mission_created", actor="core",
+                detail={"title": title, "step_count": len(steps),
+                        "requires_approval": bool(requires_approval),
+                        "source": str(source or "manual")},
+            )
+            if status == "awaiting_clarification":
+                self._record_event_tx(
+                    db, mission_id, "clarification_requested", actor="core",
+                    detail=clarification_state or {},
+                )
+
         return self.get_mission(mission_id)
+
+    def _hydrate_step(self, row):
+        step = dict(row)
+        step["requires_approval"] = bool(step.get("requires_approval"))
+        step["is_optional"] = bool(step.get("is_optional", 0))
+        step["depends_on"] = _parse_json_field(step.get("depends_on"), [])
+        if "blocked_reason" not in step or step["blocked_reason"] is None:
+            step["blocked_reason"] = ""
+        return step
+
+    def _hydrate_mission(self, row):
+        mission = dict(row)
+        mission["requires_approval"] = bool(mission.get("requires_approval"))
+        mission["clarification_state"] = _parse_json_field(
+            mission.get("clarification_state"), None
+        )
+        return mission
 
     def get_mission(self, mission_id):
         with self.connect() as db:
@@ -175,16 +389,13 @@ class MissionStore:
             if not mission:
                 return None
 
-            result = dict(mission)
-            result["requires_approval"] = bool(result["requires_approval"])
+            result = self._hydrate_mission(mission)
             result["steps"] = [
-                dict(row) for row in db.execute("""
+                self._hydrate_step(row) for row in db.execute("""
                     SELECT * FROM mission_steps
                     WHERE mission_id = ? ORDER BY position
                 """, (mission_id,)).fetchall()
             ]
-            for step in result["steps"]:
-                step["requires_approval"] = bool(step["requires_approval"])
             return result
 
     def list_missions(self, status=None, limit=50):
@@ -199,7 +410,29 @@ class MissionStore:
                     SELECT * FROM missions
                     ORDER BY created_at DESC LIMIT ?
                 """, (limit,)).fetchall()
-            return [dict(row) for row in rows]
+            return [self._hydrate_mission(row) for row in rows]
+
+    def get_active_missions(self, limit=20):
+        """Return missions that are not yet in a terminal state."""
+        placeholders = ",".join("?" for _ in ACTIVE_MISSION_STATUSES)
+        with self.connect() as db:
+            rows = db.execute(f"""
+                SELECT * FROM missions
+                WHERE status IN ({placeholders})
+                ORDER BY updated_at DESC LIMIT ?
+            """, (*sorted(ACTIVE_MISSION_STATUSES), limit)).fetchall()
+            return [self._hydrate_mission(row) for row in rows]
+
+    def list_missions_needing_attention(self, limit=20):
+        """Return missions awaiting clarification, approval, or recovery."""
+        placeholders = ",".join("?" for _ in ATTENTION_MISSION_STATUSES)
+        with self.connect() as db:
+            rows = db.execute(f"""
+                SELECT * FROM missions
+                WHERE status IN ({placeholders})
+                ORDER BY updated_at DESC LIMIT ?
+            """, (*sorted(ATTENTION_MISSION_STATUSES), limit)).fetchall()
+            return [self._hydrate_mission(row) for row in rows]
 
     def _set_mission_status(self, db, mission_id, status, error=""):
         if status not in MISSION_STATUSES:
@@ -251,15 +484,26 @@ class MissionStore:
                     raise ValueError(
                         "Mission cannot be started from this status."
                     )
+            event_type = "mission_resumed" if status == "paused" else "mission_started"
             self._set_mission_status(db, mission_id, "running")
+            self._record_event_tx(
+                db, mission_id, event_type, actor="core",
+                detail={"from_status": status},
+            )
 
     def pause_mission(self, mission_id):
         with self.connect() as db:
             self._set_mission_status(db, mission_id, "paused")
+            self._record_event_tx(
+                db, mission_id, "mission_paused", actor="user"
+            )
 
     def cancel_mission(self, mission_id):
         with self.connect() as db:
             self._set_mission_status(db, mission_id, "cancelled")
+            self._record_event_tx(
+                db, mission_id, "mission_cancelled", actor="user"
+            )
 
     def start_step(self, step_id):
         with self.connect() as db:
@@ -279,9 +523,14 @@ class MissionStore:
 
             db.execute("""
                 UPDATE mission_steps
-                SET status = 'running', error = '', updated_at = ?
+                SET status = 'running', error = '', blocked_reason = '',
+                    updated_at = ?
                 WHERE id = ?
             """, (now(), step_id))
+            self._record_event_tx(
+                db, step["mission_id"], "step_started", step_id=step_id,
+                actor="executor", detail={"position": step["position"]},
+            )
 
     def finish_step(self, step_id, result="", verification_outcome=None):
         with self.connect() as db:
@@ -304,7 +553,7 @@ class MissionStore:
             db.execute("""
                 UPDATE mission_steps
                 SET status = 'completed', result = ?, error = '',
-                    verification_outcome = ?,
+                    blocked_reason = '', verification_outcome = ?,
                     updated_at = ?
                 WHERE id = ?
             """, (
@@ -314,6 +563,14 @@ class MissionStore:
                 step_id,
             ))
 
+            self._record_event_tx(
+                db, step["mission_id"],
+                "step_verified" if verification_outcome == "verified" else "step_executed",
+                step_id=step_id, actor="executor",
+                detail={"position": step["position"],
+                        "verification_outcome": verification_outcome},
+            )
+
             remaining = db.execute("""
                 SELECT COUNT(*) FROM mission_steps
                 WHERE mission_id = ? AND status NOT IN ('completed', 'skipped')
@@ -322,15 +579,20 @@ class MissionStore:
             if remaining == 0:
                 db.execute("""
                     UPDATE missions
-                    SET status = 'completed', error = '',
-                        completed_at = ?, updated_at = ?
+                    SET status = 'completed', outcome = 'completed',
+                        error = '', completed_at = ?, updated_at = ?
                     WHERE id = ?
                 """, (now_ts, now_ts, step["mission_id"]))
+                self._record_event_tx(
+                    db, step["mission_id"], "mission_completed",
+                    actor="executor",
+                )
 
-    def fail_step(self, step_id, error, verification_outcome=None):
+    def fail_step(self, step_id, error, verification_outcome=None,
+                  fail_mission=True):
         with self.connect() as db:
             step = db.execute("""
-                SELECT mission_id FROM mission_steps WHERE id = ?
+                SELECT mission_id, position FROM mission_steps WHERE id = ?
             """, (step_id,)).fetchone()
             if not step:
                 raise ValueError("Step not found.")
@@ -357,8 +619,75 @@ class MissionStore:
                     updated_at = ?
                 WHERE id = ?
             """, (str(error), verification_outcome, now(), step_id))
-            self._set_mission_status(
-                db, step["mission_id"], "failed", str(error)
+
+            event_type = (
+                "step_verification_failed"
+                if verification_outcome == "unverified"
+                else "step_failed"
+            )
+            self._record_event_tx(
+                db, step["mission_id"], event_type, step_id=step_id,
+                actor="executor",
+                detail={"position": step["position"], "error": str(error),
+                        "verification_outcome": verification_outcome},
+            )
+
+            if fail_mission:
+                self._set_mission_status(
+                    db, step["mission_id"], "failed", str(error)
+                )
+                self._record_event_tx(
+                    db, step["mission_id"], "mission_failed",
+                    step_id=step_id, actor="executor",
+                    detail={"error": str(error)},
+                )
+
+    def skip_step(self, step_id, reason=""):
+        """Mark a pending or blocked step as skipped with an explicit reason."""
+        with self.connect() as db:
+            step = db.execute(
+                "SELECT mission_id, position, status FROM mission_steps WHERE id = ?",
+                (step_id,),
+            ).fetchone()
+            if not step:
+                raise ValueError("Step not found.")
+            if step["status"] not in {"pending", "blocked", "failed"}:
+                raise ValueError(
+                    f"Step cannot be skipped from status {step['status']!r}."
+                )
+            db.execute("""
+                UPDATE mission_steps
+                SET status = 'skipped', blocked_reason = ?, updated_at = ?
+                WHERE id = ?
+            """, (str(reason or "Skipped."), now(), step_id))
+            self._record_event_tx(
+                db, step["mission_id"], "step_skipped", step_id=step_id,
+                actor="core",
+                detail={"position": step["position"], "reason": str(reason or "Skipped.")},
+            )
+
+    def block_step(self, step_id, reason=""):
+        """Mark a pending step as blocked with an explicit reason."""
+        with self.connect() as db:
+            step = db.execute(
+                "SELECT mission_id, position, status FROM mission_steps WHERE id = ?",
+                (step_id,),
+            ).fetchone()
+            if not step:
+                raise ValueError("Step not found.")
+            if step["status"] not in {"pending", "blocked"}:
+                raise ValueError(
+                    f"Step cannot be blocked from status {step['status']!r}."
+                )
+            db.execute("""
+                UPDATE mission_steps
+                SET status = 'blocked', blocked_reason = ?, updated_at = ?
+                WHERE id = ?
+            """, (str(reason or "Blocked by prerequisite."), now(), step_id))
+            self._record_event_tx(
+                db, step["mission_id"], "step_blocked", step_id=step_id,
+                actor="executor",
+                detail={"position": step["position"], "reason": str(reason or "")},
             )
 
     def recover_interrupted(self):
@@ -378,17 +707,37 @@ class MissionStore:
 
             for row in rows:
                 mission_id = row["id"]
-                db.execute("""
-                    UPDATE mission_steps
-                    SET status = 'pending',
-                        approval_status = 'pending',
-                        approval_params_hash = NULL,
-                        approved_at = NULL,
-                        error = 'Interrupted; awaiting review/resume.',
-                        updated_at = ?
+                running_steps = db.execute("""
+                    SELECT id, approval_status FROM mission_steps
                     WHERE mission_id = ? AND status = 'running'
-                """, (now(), mission_id))
+                """, (mission_id,)).fetchall()
+                cleared_approvals = 0
+                for st in running_steps:
+                    had_approval = st["approval_status"] == "approved"
+                    if had_approval:
+                        cleared_approvals += 1
+                    reason = (
+                        "Re-approval required after interruption/restart."
+                        if had_approval
+                        else "Interrupted; awaiting review/resume."
+                    )
+                    db.execute("""
+                        UPDATE mission_steps
+                        SET status = 'pending',
+                            approval_status = 'pending',
+                            approval_params_hash = NULL,
+                            approved_at = NULL,
+                            blocked_reason = ?,
+                            error = 'Interrupted; awaiting review/resume.',
+                            updated_at = ?
+                        WHERE id = ?
+                    """, (reason, now(), st["id"]))
                 self._set_mission_status(db, mission_id, "paused")
+                self._record_event_tx(
+                    db, mission_id, "mission_recovered", actor="core",
+                    detail={"interrupted_steps": len(running_steps),
+                            "approvals_cleared": cleared_approvals},
+                )
                 recovered.append(mission_id)
 
         return recovered
@@ -400,7 +749,64 @@ class MissionStore:
                 WHERE mission_id = ? AND status = 'pending'
                 ORDER BY position LIMIT 1
             """, (mission_id,)).fetchone()
-            return dict(row) if row else None
+            return self._hydrate_step(row) if row else None
+
+    def get_ready_steps(self, mission_id):
+        """Return pending steps whose dependencies are all completed/skipped.
+
+        Ordered by ``position`` so workflows without dependencies remain
+        strictly sequential.
+        """
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT * FROM mission_steps
+                WHERE mission_id = ?
+                ORDER BY position
+            """, (mission_id,)).fetchall()
+        steps = [self._hydrate_step(r) for r in rows]
+        status_by_pos = {s["position"]: s["status"] for s in steps}
+        ready = []
+        for s in steps:
+            if s["status"] != "pending":
+                continue
+            deps = s.get("depends_on") or []
+            if all(status_by_pos.get(d) in ("completed", "skipped") for d in deps):
+                ready.append(s)
+        return ready
+
+    def next_ready_step(self, mission_id):
+        """Return the next runnable step honoring ``depends_on`` constraints."""
+        ready = self.get_ready_steps(mission_id)
+        return ready[0] if ready else None
+
+    def get_blocked_by_failure_steps(self, mission_id):
+        """Return pending steps directly or transitively blocked by failures."""
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT * FROM mission_steps
+                WHERE mission_id = ?
+                ORDER BY position
+            """, (mission_id,)).fetchall()
+        steps = [self._hydrate_step(r) for r in rows]
+        bad_positions = {
+            s["position"] for s in steps
+            if s["status"] in ("failed", "blocked")
+        }
+        blocked = []
+        changed = True
+        while changed:
+            changed = False
+            for s in steps:
+                if s["status"] != "pending":
+                    continue
+                if s["position"] in bad_positions:
+                    continue
+                deps = s.get("depends_on") or []
+                if any(d in bad_positions for d in deps):
+                    blocked.append(s)
+                    bad_positions.add(s["position"])
+                    changed = True
+        return blocked
 
     # -- mission status transitions --------------------------------------
 
@@ -428,6 +834,7 @@ class MissionStore:
                 """,
                 (now_ts, now_ts, mission_id),
             )
+            self._record_event_tx(db, mission_id, "mission_planned", actor="core")
 
     def request_approval(self, mission_id):
         """Mark a mission as waiting for approval before execution."""
@@ -443,6 +850,9 @@ class MissionStore:
             if mission["status"] != "planned":
                 raise ValueError("Only planned missions can request approval.")
             self._set_mission_status(db, mission_id, "waiting_for_approval")
+            self._record_event_tx(
+                db, mission_id, "approval_requested", actor="safety"
+            )
 
     def approve_mission(self, mission_id):
         """Transition a mission from waiting_for_approval or planned to running."""
@@ -473,6 +883,84 @@ class MissionStore:
                 WHERE id = ?
                 """,
                 (now_ts, now_ts, mission_id),
+            )
+            self._record_event_tx(db, mission_id, "mission_started", actor="core")
+
+    def finalize_mission(self, mission_id, status, outcome="", report="",
+                         error=""):
+        """Set a final/summary mission status with timestamp and audit event."""
+        if status not in MISSION_STATUSES:
+            raise ValueError(f"Invalid mission status: {status}")
+        now_ts = now()
+        with self.connect() as db:
+            mission = db.execute(
+                "SELECT status FROM missions WHERE id = ?", (mission_id,)
+            ).fetchone()
+            if not mission:
+                raise ValueError("Mission not found.")
+            completed_at = (
+                now_ts if status in TERMINAL_MISSION_STATUSES else None
+            )
+            if completed_at:
+                db.execute(
+                    """
+                    UPDATE missions
+                    SET status = ?, outcome = ?, final_report = ?, error = ?,
+                        completed_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, str(outcome or status), str(report or ""),
+                     str(error or ""), completed_at, now_ts, mission_id),
+                )
+            else:
+                db.execute(
+                    """
+                    UPDATE missions
+                    SET status = ?, outcome = ?, final_report = ?, error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, str(outcome or status), str(report or ""),
+                     str(error or ""), now_ts, mission_id),
+                )
+            self._record_event_tx(
+                db, mission_id, f"mission_{status}", actor="executor",
+                detail={"outcome": outcome or status, "error": str(error or "")},
+            )
+
+    def update_mission_report(self, mission_id, report, outcome=""):
+        """Persist a formatted progress/final report on a mission."""
+        with self.connect() as db:
+            if outcome:
+                db.execute(
+                    """
+                    UPDATE missions
+                    SET final_report = ?, outcome = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (str(report), str(outcome), now(), mission_id),
+                )
+            else:
+                db.execute(
+                    """
+                    UPDATE missions
+                    SET final_report = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (str(report), now(), mission_id),
+                )
+
+    def set_clarification_state(self, mission_id, state):
+        """Persist clarification prompt/answers JSON on a mission."""
+        raw = json.dumps(state) if state is not None else None
+        with self.connect() as db:
+            db.execute(
+                """
+                UPDATE missions
+                SET clarification_state = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (raw, now(), mission_id),
             )
 
     def complete_mission(self, mission_id):
@@ -505,11 +993,13 @@ class MissionStore:
             db.execute(
                 """
                 UPDATE missions
-                SET status = 'completed', completed_at = ?, updated_at = ?
+                SET status = 'completed', outcome = 'completed',
+                    completed_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (now_ts, now_ts, mission_id),
             )
+            self._record_event_tx(db, mission_id, "mission_completed", actor="executor")
 
     # -- step execution detail tracking ----------------------------------
 
@@ -587,6 +1077,12 @@ class MissionStore:
                 """,
                 tuple(values),
             )
+            if changed and step["approval_status"] == "approved":
+                self._record_event_tx(
+                    db, step["mission_id"], "approval_invalidated",
+                    step_id=step_id, actor="safety",
+                    detail={"reason": "skill_or_params_changed"},
+                )
 
     def update_step_approval(self, step_id, approval_status, params_hash=None):
         """Record the approval decision for a step."""
@@ -595,11 +1091,13 @@ class MissionStore:
 
         with self.connect() as db:
             step = db.execute(
-                "SELECT id FROM mission_steps WHERE id = ?", (step_id,)
+                "SELECT id, mission_id, approval_status FROM mission_steps WHERE id = ?",
+                (step_id,),
             ).fetchone()
             if not step:
                 raise ValueError("Step not found.")
 
+            prev_status = step["approval_status"]
             now_ts = now()
             db.execute(
                 """
@@ -607,6 +1105,7 @@ class MissionStore:
                 SET approval_status = ?,
                     approval_params_hash = ?,
                     approved_at = ?,
+                    blocked_reason = CASE WHEN ? = 'approved' THEN '' ELSE blocked_reason END,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -614,10 +1113,28 @@ class MissionStore:
                     approval_status,
                     params_hash,
                     now_ts if approval_status == "approved" else None,
+                    approval_status,
                     now_ts,
                     step_id,
                 ),
             )
+            if approval_status == "approved":
+                self._record_event_tx(
+                    db, step["mission_id"], "approval_granted",
+                    step_id=step_id, actor="user",
+                    detail={"params_hash": params_hash or ""},
+                )
+            elif approval_status == "denied":
+                self._record_event_tx(
+                    db, step["mission_id"], "approval_denied",
+                    step_id=step_id, actor="user",
+                )
+            elif prev_status == "approved" and approval_status == "pending":
+                self._record_event_tx(
+                    db, step["mission_id"], "approval_invalidated",
+                    step_id=step_id, actor="safety",
+                    detail={"reason": "reset_to_pending"},
+                )
 
     def increment_step_retry(self, step_id):
         """Increment the retry count and return the step to the pending queue.
@@ -627,6 +1144,10 @@ class MissionStore:
         as complete and skip the retry.
         """
         with self.connect() as db:
+            step = db.execute(
+                "SELECT mission_id, retry_count FROM mission_steps WHERE id = ?",
+                (step_id,),
+            ).fetchone()
             db.execute(
                 """
                 UPDATE mission_steps
@@ -638,6 +1159,12 @@ class MissionStore:
                 """,
                 (now(), step_id),
             )
+            if step:
+                self._record_event_tx(
+                    db, step["mission_id"], "step_retry", step_id=step_id,
+                    actor="executor",
+                    detail={"retry_count": (step["retry_count"] or 0) + 1},
+                )
 
     def get_step(self, step_id):
         """Return a single step by ID."""
@@ -645,7 +1172,7 @@ class MissionStore:
             row = db.execute(
                 "SELECT * FROM mission_steps WHERE id = ?", (step_id,)
             ).fetchone()
-            return dict(row) if row else None
+            return self._hydrate_step(row) if row else None
 
     def get_pending_steps(self, mission_id):
         """Return all pending steps for a mission, ordered by position."""
@@ -655,7 +1182,7 @@ class MissionStore:
                 WHERE mission_id = ? AND status = 'pending'
                 ORDER BY position
             """, (mission_id,)).fetchall()
-            return [dict(row) for row in rows]
+            return [self._hydrate_step(row) for row in rows]
 
     def get_steps_by_status(self, mission_id, status):
         """Return all steps for a mission with a given status."""
@@ -665,4 +1192,4 @@ class MissionStore:
                 WHERE mission_id = ? AND status = ?
                 ORDER BY position
             """, (mission_id, status)).fetchall()
-            return [dict(row) for row in rows]
+            return [self._hydrate_step(row) for row in rows]
