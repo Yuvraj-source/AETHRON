@@ -124,6 +124,31 @@ class DesktopController:
         with self._state_lock:
             return self._state_detail
 
+    @property
+    def is_listening(self) -> bool:
+        return bool(self._busy_listen)
+
+    @property
+    def is_speaking(self) -> bool:
+        return bool(self._busy_speak)
+
+    @property
+    def is_thinking(self) -> bool:
+        return bool(self._busy_chat)
+
+    @property
+    def is_executing_mission(self) -> bool:
+        return bool(self._busy_mission)
+
+    def _emit_voice_state(self, status: str, detail: str = "") -> None:
+        self._emit(
+            "voice_state",
+            status=status,
+            detail=detail,
+            listening=self._busy_listen,
+            speaking=self._busy_speak,
+        )
+
     def _set_state(self, state: str, detail: str = "") -> None:
         with self._state_lock:
             self._state = state
@@ -508,6 +533,7 @@ class DesktopController:
         def _work() -> None:
             self._busy_speak = True
             self._set_state(STATE_SPEAKING, "Speaking…")
+            self._emit_voice_state("speaking", "Playing response via TTS…")
             try:
                 speak_fn, _, set_mode = self._resolve_tts()
                 if set_mode is not None:
@@ -522,10 +548,23 @@ class DesktopController:
                 )
             finally:
                 self._busy_speak = False
+                self._emit_voice_state("idle", "Voice ready")
                 if not (self._busy_chat or self._busy_listen or self._busy_mission):
                     self._set_state(STATE_READY, "Ready")
 
         return self._spawn(_work, "aethron-tts")
+
+    def test_voice_output(self) -> Optional[threading.Thread]:
+        """Play a short test phrase through the real TTS backend."""
+        if not self._tts_available:
+            self._emit(
+                "system_message",
+                text="Voice output is unavailable (pyttsx3 not installed).",
+                level="error",
+                time=_timestamp(),
+            )
+            return None
+        return self.speak_text("AETHRON voice output is online.")
 
     def stop_speaking(self) -> None:
         try:
@@ -534,6 +573,7 @@ class DesktopController:
                 stop_fn()
         except Exception:
             pass
+        self._emit_voice_state("stopping", "Stopping speech…")
 
     def start_listening(self) -> Optional[threading.Thread]:
         """Single-utterance push-to-talk capture (never auto-starts or loops)."""
@@ -551,6 +591,7 @@ class DesktopController:
         def _work() -> None:
             self._busy_listen = True
             self._set_state(STATE_LISTENING, "Listening (push-to-talk)…")
+            self._emit_voice_state("listening", "Listening for one utterance…")
             transcript = ""
             try:
                 listen_fn, _, reset_fn = self._resolve_stt()
@@ -566,6 +607,7 @@ class DesktopController:
                 )
             finally:
                 self._busy_listen = False
+                self._emit_voice_state("idle", "Voice ready")
 
             if self._shutdown.is_set():
                 return
@@ -591,6 +633,7 @@ class DesktopController:
                 stop_fn()
         except Exception:
             pass
+        self._emit_voice_state("stopping", "Stopping microphone…")
 
     # -- lifecycle -------------------------------------------------------
 

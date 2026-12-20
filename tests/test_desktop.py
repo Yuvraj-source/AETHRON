@@ -319,7 +319,14 @@ class DesktopControllerTests(unittest.TestCase):
 
     def test_tkinter_app_smoke_construction(self):
         import tkinter as tk
-        from desktop.app import AethronDesktopApp
+        from desktop.app import AethronDesktopApp, _step_icon
+        from desktop.controller import (
+            STATE_EXECUTING_MISSION,
+            STATE_LISTENING,
+            STATE_SPEAKING,
+            STATE_THINKING,
+            STATE_WAITING_APPROVAL,
+        )
 
         try:
             root = tk.Tk()
@@ -329,10 +336,59 @@ class DesktopControllerTests(unittest.TestCase):
 
         app = AethronDesktopApp(controller=self.ctrl, root=root)
         root.update_idletasks()
-        # Process a quick event tick and close cleanly.
+
+        # Verify all presence-orb states render without error.
+        for st in (
+            STATE_READY,
+            STATE_THINKING,
+            STATE_LISTENING,
+            STATE_SPEAKING,
+            STATE_EXECUTING_MISSION,
+            STATE_WAITING_APPROVAL,
+            STATE_ERROR,
+            STATE_UNAVAILABLE,
+        ):
+            app.orb.set_state(st)
+            app.orb.tick()
+
+        # Verify live theme switching refreshes surfaces cleanly.
+        for theme in ("violet", "emerald", "cyan"):
+            app._apply_theme(theme)
+            self.assertEqual(app.palette.name, theme)
+
+        # Verify voice_state event updates controls cleanly.
+        app._handle_event(
+            type("Ev", (), {"kind": "voice_state", "payload": {"listening": True, "speaking": False, "detail": "Listening"}})()
+        )
+        self.assertEqual(str(app.btn_stop_listen["state"]), "normal")
+        self.assertEqual(str(app.btn_listen["state"]), "disabled")
+
+        app._handle_event(
+            type("Ev", (), {"kind": "voice_state", "payload": {"listening": False, "speaking": True, "detail": "Speaking"}})()
+        )
+        self.assertEqual(str(app.btn_stop_speak["state"]), "normal")
+
+        # Verify step icon helper.
+        self.assertEqual(_step_icon("completed", "verified"), "✓")
+        self.assertEqual(_step_icon("failed"), "✕")
+        self.assertEqual(_step_icon("blocked"), "⚠")
+
         app._poll_events()
         app._on_close()
         self.assertTrue(app._destroyed)
+
+    def test_repeated_voice_cycles_and_test_tts(self):
+        with patch("core.intelligence.orchestrator.memory_store", self.mem):
+            for _ in range(3):
+                t = self.ctrl.start_listening()
+                self.assertIsNotNone(t)
+                t.join(timeout=5)
+                self.assertFalse(self.ctrl.is_listening)
+            t_tts = self.ctrl.test_voice_output()
+            self.assertIsNotNone(t_tts)
+            t_tts.join(timeout=5)
+            self.assertFalse(self.ctrl.is_speaking)
+        self.assertTrue(any("voice output is online" in s.lower() for s in self.spoken))
 
 
 if __name__ == "__main__":

@@ -32,21 +32,24 @@ class ThemePalette:
     status_mission: str
     status_approval: str
     status_error: str
+    bg_hover: str = "#1B2840"
+    accent_violet: str = "#8B5CF6"
 
 
 _BASE: Dict[str, str] = {
-    "bg_root": "#0A0E16",
-    "bg_header": "#0D1320",
-    "bg_sidebar": "#0E1524",
-    "bg_card": "#131C2E",
-    "bg_input": "#101828",
-    "bg_user_msg": "#16233A",
-    "bg_assistant_msg": "#11192B",
-    "bg_system_msg": "#1A1E2B",
-    "border": "#24324D",
-    "border_subtle": "#1A253B",
-    "text_primary": "#E6EDF7",
-    "text_secondary": "#A7B5CC",
+    "bg_root": "#090D14",
+    "bg_header": "#0C121E",
+    "bg_sidebar": "#0D1422",
+    "bg_card": "#121B2D",
+    "bg_input": "#0F1726",
+    "bg_user_msg": "#15233B",
+    "bg_assistant_msg": "#10182A",
+    "bg_system_msg": "#181C29",
+    "bg_hover": "#1B2840",
+    "border": "#22304A",
+    "border_subtle": "#182338",
+    "text_primary": "#E8EFF9",
+    "text_secondary": "#A7B6CE",
     "text_muted": "#6D7E9A",
     "status_ready": "#34D399",
     "status_thinking": "#38BDF8",
@@ -55,6 +58,7 @@ _BASE: Dict[str, str] = {
     "status_mission": "#F59E0B",
     "status_approval": "#FBBF24",
     "status_error": "#F87171",
+    "accent_violet": "#8B5CF6",
 }
 
 THEMES: Dict[str, ThemePalette] = {
