@@ -1,0 +1,603 @@
+"""UI-independent controller for AETHRON Desktop v1.
+
+Connects the desktop interface to AETHRON's existing Core APIs
+(``AethronOrchestrator``, ``MissionEngine``, ``MissionExecutor``,
+``core.intelligence.providers``, and voice modules) while keeping all
+blocking work off the UI thread via daemon worker threads and a thread-safe
+event queue.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+import importlib.util
+import queue
+import threading
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from core.intelligence.orchestrator import AethronOrchestrator
+from core.intelligence.providers import create_provider, get_default_provider
+from core.intelligence.providers.base import AIProvider
+from desktop.settings import DesktopSettings, load_settings, save_settings
+
+# Canonical assistant states shown in the Desktop UI.
+STATE_READY = "ready"
+STATE_THINKING = "thinking"
+STATE_LISTENING = "listening"
+STATE_SPEAKING = "speaking"
+STATE_EXECUTING_MISSION = "executing_mission"
+STATE_WAITING_APPROVAL = "waiting_for_approval"
+STATE_ERROR = "error"
+STATE_UNAVAILABLE = "unavailable"
+
+
+def _timestamp() -> str:
+    return datetime.now().strftime("%H:%M")
+
+
+@dataclass
+class DesktopEvent:
+    """Thread-safe event sent from background workers to the Desktop UI."""
+
+    kind: str
+    payload: Dict[str, Any] = field(default_factory=dict)
+
+
+class DesktopController:
+    """Manages state, background execution, and Core API calls for Desktop v1."""
+
+    def __init__(
+        self,
+        orchestrator: Optional[AethronOrchestrator] = None,
+        settings_path: Optional[Path] = None,
+        tts_speak: Optional[Callable[..., bool]] = None,
+        tts_stop: Optional[Callable[[], None]] = None,
+        tts_set_mode: Optional[Callable[[str], None]] = None,
+        stt_listen_once: Optional[Callable[..., str]] = None,
+        stt_stop: Optional[Callable[[], None]] = None,
+        stt_reset: Optional[Callable[[], None]] = None,
+        provider_factory: Optional[Callable[..., AIProvider]] = None,
+    ) -> None:
+        self.settings_path = Path(settings_path) if settings_path is not None else None
+        self.settings: DesktopSettings = load_settings(self.settings_path)
+        self.orchestrator: AethronOrchestrator = (
+            orchestrator if orchestrator is not None else AethronOrchestrator()
+        )
+        self._provider_factory = provider_factory or create_provider
+
+        # Voice callables (injectable for deterministic testing).
+        self._tts_speak = tts_speak
+        self._tts_stop = tts_stop
+        self._tts_set_mode = tts_set_mode
+        self._stt_listen_once = stt_listen_once
+        self._stt_stop = stt_stop
+        self._stt_reset = stt_reset
+
+        self.events: "queue.Queue[DesktopEvent]" = queue.Queue()
+        self._state_lock = threading.Lock()
+        self._state: str = STATE_READY
+        self._state_detail: str = "Ready"
+        self._shutdown = threading.Event()
+        self._busy_chat = False
+        self._busy_listen = False
+        self._busy_speak = False
+        self._busy_mission = False
+
+        # Probe installed voice dependencies honestly without loading models.
+        self._stt_available = bool(
+            stt_listen_once is not None
+            or (
+                importlib.util.find_spec("faster_whisper") is not None
+                and importlib.util.find_spec("numpy") is not None
+                and importlib.util.find_spec("sounddevice") is not None
+            )
+        )
+        self._tts_available = bool(
+            tts_speak is not None
+            or importlib.util.find_spec("pyttsx3") is not None
+        )
+
+    # -- event & state helpers -------------------------------------------
+
+    def _emit(self, kind: str, **payload: Any) -> None:
+        self.events.put(DesktopEvent(kind=kind, payload=payload))
+
+    def drain_events(self) -> List[DesktopEvent]:
+        """Pop all queued events without blocking."""
+        items: List[DesktopEvent] = []
+        while True:
+            try:
+                items.append(self.events.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    @property
+    def state(self) -> str:
+        with self._state_lock:
+            return self._state
+
+    @property
+    def state_detail(self) -> str:
+        with self._state_lock:
+            return self._state_detail
+
+    def _set_state(self, state: str, detail: str = "") -> None:
+        with self._state_lock:
+            self._state = state
+            self._state_detail = detail or state.replace("_", " ").title()
+        self._emit("state", state=state, detail=self._state_detail)
+
+    def _spawn(self, target: Callable[[], None], name: str) -> threading.Thread:
+        thread = threading.Thread(target=target, name=name, daemon=True)
+        thread.start()
+        return thread
+
+    # -- identity & capabilities info ------------------------------------
+
+    def identity_summary(self) -> Dict[str, str]:
+        ident = self.orchestrator.identity
+        return {
+            "name": ident.name,
+            "role": ident.role,
+            "created_by": ident.created_by,
+        }
+
+    def voice_capabilities(self) -> Dict[str, Any]:
+        return {
+            "stt_available": self._stt_available,
+            "tts_available": self._tts_available,
+            "stt_note": (
+                "Experimental (single-utterance push-to-talk via faster-whisper)"
+                if self._stt_available
+                else "Unavailable (missing faster-whisper / numpy / sounddevice)"
+            ),
+            "tts_note": (
+                "pyttsx3 (Windows SAPI5)"
+                if self._tts_available
+                else "Unavailable (pyttsx3 not installed)"
+            ),
+            "voice_output_enabled": self.settings.voice_output_enabled,
+            "voice_mode": self.settings.voice_mode,
+        }
+
+    # -- provider status & switching -------------------------------------
+
+    def get_provider_info(self) -> Dict[str, Any]:
+        """Return safe, non-secret provider metadata and availability."""
+        try:
+            provider = self.orchestrator._resolve_provider()
+        except Exception as exc:
+            return {
+                "name": "unknown",
+                "model": "unknown",
+                "available": False,
+                "reason": str(exc),
+            }
+
+        available = False
+        reason = ""
+        try:
+            available = bool(provider.is_available())
+        except Exception as exc:
+            reason = str(exc)
+
+        if not available and not reason:
+            if provider.name == "openai" and not getattr(provider, "has_api_key", False):
+                reason = "OPENAI_API_KEY is not configured in the environment."
+            elif provider.name == "ollama":
+                reason = "Local Ollama server is not reachable."
+            else:
+                reason = "Provider backend is currently unavailable."
+
+        return {
+            "name": getattr(provider, "name", type(provider).__name__),
+            "model": getattr(provider, "model", "unknown"),
+            "available": available,
+            "reason": reason,
+        }
+
+    def refresh_provider_status(self) -> threading.Thread:
+        def _work() -> None:
+            info = self.get_provider_info()
+            self._emit("provider", **info)
+            if not info["available"] and not (
+                self._busy_chat or self._busy_listen or self._busy_mission
+            ):
+                self._set_state(
+                    STATE_UNAVAILABLE,
+                    info["reason"] or f"{info['name']} unavailable",
+                )
+            elif self.state in (STATE_UNAVAILABLE, STATE_ERROR) and not (
+                self._busy_chat or self._busy_listen or self._busy_mission
+            ):
+                self._set_state(STATE_READY, "Ready")
+
+        return self._spawn(_work, "aethron-provider-check")
+
+    def switch_provider(self, provider_name: str) -> threading.Thread:
+        """Switch provider safely using the existing factory & Orchestrator."""
+        target_name = (provider_name or "").strip().lower()
+
+        def _work() -> None:
+            previous = self.orchestrator.provider
+            try:
+                candidate = self._provider_factory(target_name)
+            except Exception as exc:
+                self._emit(
+                    "system_message",
+                    text=f"Could not switch to provider '{target_name}': {exc}",
+                    level="error",
+                    time=_timestamp(),
+                )
+                return
+
+            if target_name == "openai" and not getattr(candidate, "has_api_key", True):
+                self._emit(
+                    "system_message",
+                    text=(
+                        "Cannot switch to OpenAI: OPENAI_API_KEY is not configured "
+                        "in your environment. Keeping the current provider."
+                    ),
+                    level="error",
+                    time=_timestamp(),
+                )
+                self._emit("provider", **self.get_provider_info())
+                return
+
+            available = False
+            try:
+                available = bool(candidate.is_available())
+            except Exception:
+                available = False
+
+            if not available:
+                self._emit(
+                    "system_message",
+                    text=(
+                        f"Provider '{target_name}' is not reachable right now. "
+                        "Keeping the current provider."
+                    ),
+                    level="error",
+                    time=_timestamp(),
+                )
+                if previous is not None:
+                    self._emit("provider", **self.get_provider_info())
+                return
+
+            self.orchestrator.set_provider(candidate)
+            self.settings.provider = target_name
+            save_settings(self.settings, self.settings_path)
+            info = self.get_provider_info()
+            self._emit("provider", **info)
+            self._emit(
+                "system_message",
+                text=f"Switched active provider to {info['name']} ({info['model']}).",
+                level="info",
+                time=_timestamp(),
+            )
+            if not (self._busy_chat or self._busy_listen or self._busy_mission):
+                self._set_state(STATE_READY, "Ready")
+
+        return self._spawn(_work, "aethron-provider-switch")
+
+    # -- chat & conversation ---------------------------------------------
+
+    def send_message(self, text: str) -> Optional[threading.Thread]:
+        """Send a user message to ``AethronOrchestrator.process()`` off-thread."""
+        message = (text or "").strip()
+        if not message:
+            return None
+
+        self._emit(
+            "message",
+            role="user",
+            text=message,
+            time=_timestamp(),
+        )
+
+        def _work() -> None:
+            self._busy_chat = True
+            self._set_state(STATE_THINKING, "Thinking…")
+            try:
+                response = self.orchestrator.process(message)
+            except Exception as exc:
+                response = f"I encountered an error processing your request: {exc}"
+                self._set_state(STATE_ERROR, "Error")
+                self._emit(
+                    "message",
+                    role="assistant",
+                    text=response,
+                    time=_timestamp(),
+                    is_error=True,
+                )
+                self._busy_chat = False
+                return
+
+            reply = (response or "").strip() or (
+                "I couldn't formulate a response. Please try again."
+            )
+            self._emit(
+                "message",
+                role="assistant",
+                text=reply,
+                time=_timestamp(),
+            )
+            self._busy_chat = False
+
+            # Refresh mission view automatically after chat turns that may have
+            # planned, started, paused, approved, or cancelled a mission.
+            if self.orchestrator._mission_engine is not None or self.orchestrator._mission_executor is not None:
+                self._emit_missions_snapshot()
+
+            # Check for obvious unavailability wording so status reflects reality.
+            lower = reply.lower()
+            if lower.startswith("i cannot connect to my intelligence engine"):
+                self._set_state(STATE_UNAVAILABLE, "Provider unavailable")
+            elif "waiting_for_approval" in lower:
+                self._set_state(STATE_WAITING_APPROVAL, "Waiting for approval")
+            else:
+                self._set_state(STATE_READY, "Ready")
+
+            if self.settings.voice_output_enabled and self._tts_available and not self._shutdown.is_set():
+                self.speak_text(reply)
+
+        return self._spawn(_work, "aethron-chat")
+
+    def clear_conversation(self) -> None:
+        """Clear local display and in-memory conversation state.
+
+        Does NOT delete durable user memories stored in SQLite.
+        """
+        self.orchestrator.conversation.clear()
+        self._emit("clear_chat")
+        self._emit(
+            "system_message",
+            text="Display and active conversation context cleared. Saved long-term memories are preserved.",
+            level="info",
+            time=_timestamp(),
+        )
+
+    # -- missions --------------------------------------------------------
+
+    def _emit_missions_snapshot(self) -> None:
+        try:
+            engine = self.orchestrator._get_mission_engine()
+            executor = self.orchestrator._get_mission_executor()
+            missions = engine.list(limit=20)
+            summaries = []
+            waiting_approval = False
+            for m in missions:
+                summary = executor.mission_summary(m["id"])
+                if summary is not None:
+                    summary["report"] = executor.format_progress_report(m["id"])
+                    summaries.append(summary)
+                    if summary["status"] == "waiting_for_approval":
+                        waiting_approval = True
+            self._emit("missions", missions=summaries)
+            if waiting_approval and not (self._busy_chat or self._busy_mission):
+                self._set_state(STATE_WAITING_APPROVAL, "Waiting for approval")
+        except Exception as exc:
+            self._emit(
+                "system_message",
+                text=f"Could not load missions: {exc}",
+                level="error",
+                time=_timestamp(),
+            )
+
+    def refresh_missions(self) -> threading.Thread:
+        return self._spawn(self._emit_missions_snapshot, "aethron-missions-refresh")
+
+    def run_mission_action(
+        self,
+        action: str,
+        mission_id: Optional[str] = None,
+        step_position: Optional[int] = None,
+    ) -> threading.Thread:
+        """Execute a real mission lifecycle action on a background thread."""
+
+        def _work() -> None:
+            self._busy_mission = True
+            self._set_state(STATE_EXECUTING_MISSION, f"Mission: {action}…")
+            try:
+                engine = self.orchestrator._get_mission_engine()
+                executor = self.orchestrator._get_mission_executor()
+
+                if action == "recover":
+                    recovered = engine.recover()
+                    msg = (
+                        f"Recovered {len(recovered)} interrupted mission(s) and paused them for review."
+                        if recovered
+                        else "No interrupted running missions needed recovery."
+                    )
+                elif not mission_id:
+                    msg = "Please select a mission first."
+                elif action == "start":
+                    res = executor.execute_mission(mission_id)
+                    msg = res.get("message") or executor.format_progress_report(mission_id)
+                elif action == "resume":
+                    m = engine.get(mission_id)
+                    if m and m["status"] == "paused":
+                        engine.start(mission_id)
+                    res = executor.execute_mission(mission_id)
+                    msg = res.get("message") or executor.format_progress_report(mission_id)
+                elif action == "pause":
+                    engine.pause(mission_id)
+                    msg = f"Mission paused (ID: {mission_id[:8]}…)."
+                elif action == "cancel":
+                    engine.cancel(mission_id)
+                    msg = f"Mission cancelled (ID: {mission_id[:8]}…)."
+                elif action == "approve_step":
+                    if step_position is None:
+                        msg = "Please specify a step number to approve."
+                    else:
+                        res = executor.approve_step_by_position(mission_id, int(step_position))
+                        msg = res.get("message") or res.get("error") or "Approval updated."
+                elif action == "report":
+                    msg = executor.format_final_report(mission_id)
+                else:
+                    msg = f"Unsupported mission action: {action}"
+
+                self._emit(
+                    "system_message",
+                    text=msg,
+                    level="info",
+                    time=_timestamp(),
+                )
+            except Exception as exc:
+                self._emit(
+                    "system_message",
+                    text=f"Mission action '{action}' failed: {exc}",
+                    level="error",
+                    time=_timestamp(),
+                )
+            finally:
+                self._busy_mission = False
+                self._emit_missions_snapshot()
+                if not (self._busy_chat or self._busy_listen):
+                    self._set_state(STATE_READY, "Ready")
+
+        return self._spawn(_work, f"aethron-mission-{action}")
+
+    # -- voice controls --------------------------------------------------
+
+    def _resolve_tts(self):
+        if self._tts_speak is not None:
+            return self._tts_speak, self._tts_stop, self._tts_set_mode
+        from core.voice import voice_engine
+
+        return voice_engine.speak, voice_engine.stop, voice_engine.set_voice_mode
+
+    def _resolve_stt(self):
+        if self._stt_listen_once is not None:
+            return self._stt_listen_once, self._stt_stop, self._stt_reset
+        from core.voice import speech_to_text
+
+        return speech_to_text.listen_once, speech_to_text.stop, speech_to_text.reset
+
+    def set_voice_output(self, enabled: bool) -> None:
+        self.settings.voice_output_enabled = bool(enabled)
+        save_settings(self.settings, self.settings_path)
+        self._emit("settings", **self.settings.to_dict())
+
+    def set_voice_mode(self, mode: str) -> None:
+        if mode not in ("standard", "command"):
+            return
+        self.settings.voice_mode = mode
+        save_settings(self.settings, self.settings_path)
+        try:
+            _, _, set_mode = self._resolve_tts()
+            if set_mode is not None:
+                set_mode(mode)
+        except Exception:
+            pass
+        self._emit("settings", **self.settings.to_dict())
+
+    def set_accent_theme(self, theme: str) -> None:
+        self.settings.accent_theme = theme
+        self.settings.sanitize()
+        save_settings(self.settings, self.settings_path)
+        self._emit("settings", **self.settings.to_dict())
+
+    def speak_text(self, text: str) -> Optional[threading.Thread]:
+        if not self._tts_available or not (text or "").strip():
+            return None
+
+        def _work() -> None:
+            self._busy_speak = True
+            self._set_state(STATE_SPEAKING, "Speaking…")
+            try:
+                speak_fn, _, set_mode = self._resolve_tts()
+                if set_mode is not None:
+                    set_mode(self.settings.voice_mode)
+                speak_fn(text.strip())
+            except Exception as exc:
+                self._emit(
+                    "system_message",
+                    text=f"Voice playback failed: {exc}",
+                    level="error",
+                    time=_timestamp(),
+                )
+            finally:
+                self._busy_speak = False
+                if not (self._busy_chat or self._busy_listen or self._busy_mission):
+                    self._set_state(STATE_READY, "Ready")
+
+        return self._spawn(_work, "aethron-tts")
+
+    def stop_speaking(self) -> None:
+        try:
+            _, stop_fn, _ = self._resolve_tts()
+            if stop_fn is not None:
+                stop_fn()
+        except Exception:
+            pass
+
+    def start_listening(self) -> Optional[threading.Thread]:
+        """Single-utterance push-to-talk capture (never auto-starts or loops)."""
+        if not self._stt_available:
+            self._emit(
+                "system_message",
+                text="Voice input is unavailable in this environment (missing STT dependencies).",
+                level="error",
+                time=_timestamp(),
+            )
+            return None
+        if self._busy_listen:
+            return None
+
+        def _work() -> None:
+            self._busy_listen = True
+            self._set_state(STATE_LISTENING, "Listening (push-to-talk)…")
+            transcript = ""
+            try:
+                listen_fn, _, reset_fn = self._resolve_stt()
+                if reset_fn is not None:
+                    reset_fn()
+                transcript = (listen_fn() or "").strip()
+            except Exception as exc:
+                self._emit(
+                    "system_message",
+                    text=f"Microphone listen failed: {exc}",
+                    level="error",
+                    time=_timestamp(),
+                )
+            finally:
+                self._busy_listen = False
+
+            if self._shutdown.is_set():
+                return
+
+            if transcript:
+                self.send_message(transcript)
+            else:
+                self._emit(
+                    "system_message",
+                    text="No speech recognized (or listening stopped).",
+                    level="info",
+                    time=_timestamp(),
+                )
+                if not (self._busy_chat or self._busy_mission):
+                    self._set_state(STATE_READY, "Ready")
+
+        return self._spawn(_work, "aethron-stt")
+
+    def stop_listening(self) -> None:
+        try:
+            _, stop_fn, _ = self._resolve_stt()
+            if stop_fn is not None:
+                stop_fn()
+        except Exception:
+            pass
+
+    # -- lifecycle -------------------------------------------------------
+
+    def shutdown(self) -> None:
+        """Stop active voice operations cleanly before window close."""
+        self._shutdown.set()
+        if self._busy_listen:
+            self.stop_listening()
+        if self._busy_speak:
+            self.stop_speaking()
