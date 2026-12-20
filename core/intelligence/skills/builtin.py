@@ -74,12 +74,16 @@ class DateTimeSkill(Skill):
 
     input_schema = {
         "type": "object",
-        "properties": {"kind": {"type": "string", "enum": ["time", "date"]}},
+        "properties": {
+            "kind": {"type": "string", "enum": ["time", "date"], "default": "time"},
+        },
         "additionalProperties": False,
     }
 
     def validate_input(self, params: Dict[str, Any]) -> bool:
         if not isinstance(params, dict):
+            return False
+        if not set(params.keys()).issubset({"kind"}):
             return False
         kind = params.get("kind", "time")
         return kind in ("time", "date")
@@ -111,7 +115,7 @@ class MemoryRecallSkill(Skill):
         "type": "object",
         "properties": {
             "query": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
         },
         "required": ["query"],
         "additionalProperties": False,
@@ -120,11 +124,17 @@ class MemoryRecallSkill(Skill):
     def validate_input(self, params: Dict[str, Any]) -> bool:
         if not isinstance(params, dict):
             return False
+        if not set(params.keys()).issubset({"query", "limit"}):
+            return False
         query = params.get("query")
         if not isinstance(query, str) or not query.strip():
             return False
         limit = params.get("limit", 5)
-        return isinstance(limit, int) and 1 <= limit <= 20
+        return (
+            isinstance(limit, int)
+            and not isinstance(limit, bool)
+            and 1 <= limit <= 20
+        )
 
     def execute(self, params: Dict[str, Any]) -> SkillResult:
         query = params["query"]
@@ -162,15 +172,23 @@ class MemoryListSkill(Skill):
 
     input_schema = {
         "type": "object",
-        "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+        "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+        },
         "additionalProperties": False,
     }
 
     def validate_input(self, params: Dict[str, Any]) -> bool:
         if not isinstance(params, dict):
             return False
+        if not set(params.keys()).issubset({"limit"}):
+            return False
         limit = params.get("limit", 10)
-        return isinstance(limit, int) and 1 <= limit <= 50
+        return (
+            isinstance(limit, int)
+            and not isinstance(limit, bool)
+            and 1 <= limit <= 50
+        )
 
     def execute(self, params: Dict[str, Any]) -> SkillResult:
         limit = params.get("limit", 10)
@@ -505,12 +523,21 @@ class ScreenshotSkill(Skill):
     def execute(self, params: Dict[str, Any]) -> SkillResult:
         try:
             output = _v2_screenshot()
-            verified = "saved" in output.lower() or "Screenshot" in output
+            lower_out = (output or "").lower()
+            verified = (
+                "saved" in lower_out
+                and "failed" not in lower_out
+                and "error" not in lower_out
+            )
             return SkillResult(
                 success=verified,
                 output=output,
                 verified=verified,
-                verification_details="Screenshot saved via PowerShell GDI+ capture.",
+                verification_details=(
+                    "Screenshot saved via PowerShell GDI+ capture."
+                    if verified
+                    else f"Screenshot handler did not confirm save: {output}"
+                ),
             )
         except Exception as error:  # pragma: no cover - defensive
             return SkillResult(success=False, output="", error=str(error))
