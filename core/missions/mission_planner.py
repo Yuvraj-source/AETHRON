@@ -57,7 +57,10 @@ Rules:
   questions in "clarifying_questions" (and leave "steps": []).
 - Otherwise create 1 to 8 useful, specific, realistic steps.
 - Only assign "skill_name" from the AVAILABLE SKILLS list provided below.
-  If no registered skill fits a step, use null.
+  If no registered skill fits a step, use null — note that steps with null
+  skill_name cannot be auto-executed by AETHRON and must be completed manually.
+  Do NOT pretend AETHRON has web-search, email, or external portal skills if
+  they are not listed in AVAILABLE SKILLS.
 - When assigning "skill_name", "input_params" must match that skill's schema.
 - Use "depends_on" as 1-based step position integers (e.g. [1] means step
   depends on step 1). Never create self-dependencies or cycles.
@@ -92,6 +95,7 @@ class PlanResult:
     error: Optional[str] = None
     provider_used: str = ""
     draft_mission: Optional[Dict[str, Any]] = None
+    unexecutable_steps: List[int] = field(default_factory=list)
 
 
 def _build_skills_summary(registry: SkillRegistry) -> str:
@@ -239,14 +243,21 @@ def _parse_and_validate_plan(
             candidate = str(raw_skill).strip()
             if not effective_registry.has(candidate):
                 warnings.append(
-                    f"Step {idx} referenced unregistered skill {candidate!r}; cleared."
+                    f"Step {idx} referenced unregistered skill {candidate!r}; cleared "
+                    "(cannot be auto-executed)."
                 )
             elif not effective_registry.is_available(candidate):
                 warnings.append(
-                    f"Step {idx} referenced unavailable skill {candidate!r}; cleared."
+                    f"Step {idx} referenced unavailable skill {candidate!r}; cleared "
+                    "(cannot be auto-executed)."
                 )
             else:
                 skill_name = candidate
+        else:
+            warnings.append(
+                f"Step {idx} ({step_title.strip()!r}) has no assigned registered "
+                "skill and cannot be auto-executed."
+            )
 
         # Validate input_params strictly against the registered skill schema.
         raw_params = step.get("input_params")
@@ -362,6 +373,7 @@ def plan_mission_result(
     safety: Optional[SafetyPolicy] = None,
     context: Optional[Sequence[str]] = None,
     source: str = "manual",
+    require_executable_skills: bool = False,
 ) -> PlanResult:
     """Plan a mission from ``user_goal`` and return a structured :class:`PlanResult`.
 
@@ -428,6 +440,22 @@ def plan_mission_result(
             draft_mission=draft,
         )
 
+    unexecutable_steps = [
+        idx for idx, step in enumerate(plan["steps"], start=1)
+        if not step.get("skill_name")
+    ]
+    if require_executable_skills and unexecutable_steps:
+        return PlanResult(
+            warnings=plan["warnings"],
+            unexecutable_steps=unexecutable_steps,
+            error=(
+                "Plan rejected before execution: step(s) "
+                f"{', '.join(str(i) for i in unexecutable_steps)} have no valid "
+                "registered skill."
+            ),
+            provider_used=provider_used,
+        )
+
     approval_required = any(
         step["requires_approval"] for step in plan["steps"]
     )
@@ -444,7 +472,11 @@ def plan_mission_result(
             mission["id"],
             "planner_validation_warnings",
             actor="core",
-            detail={"warnings": plan["warnings"], "provider": provider_used},
+            detail={
+                "warnings": plan["warnings"],
+                "unexecutable_steps": unexecutable_steps,
+                "provider": provider_used,
+            },
         )
     else:
         mission_engine.record_event(
@@ -458,6 +490,7 @@ def plan_mission_result(
         mission=mission,
         warnings=plan["warnings"],
         provider_used=provider_used,
+        unexecutable_steps=unexecutable_steps,
     )
 
 
@@ -469,6 +502,7 @@ def plan_mission(
     safety: Optional[SafetyPolicy] = None,
     context: Optional[Sequence[str]] = None,
     source: str = "manual",
+    require_executable_skills: bool = False,
 ) -> Dict[str, Any]:
     """Backward-compatible wrapper returning the created mission dictionary.
 
@@ -482,6 +516,7 @@ def plan_mission(
         safety=safety,
         context=context,
         source=source,
+        require_executable_skills=require_executable_skills,
     )
     if result.needs_clarification:
         raise ValueError(

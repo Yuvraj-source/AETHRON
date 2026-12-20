@@ -1196,6 +1196,8 @@ class AethronDesktopApp:
             meta_bits = [st.replace("_", " ")]
             if ver:
                 meta_bits.append(f"verification: {ver}")
+            elif not s.get("skill") and st == "pending":
+                meta_bits.append("manual / no skill assigned")
             if s.get("depends_on"):
                 meta_bits.append(f"after step {s['depends_on']}")
             if s.get("is_optional"):

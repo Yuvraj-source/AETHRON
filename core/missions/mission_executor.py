@@ -237,6 +237,15 @@ class MissionExecutor:
         skill = self.registry.get(skill_name)
         return skill.permission_category if skill else None
 
+    def _unassigned_skill_message(self, step: Dict[str, Any]) -> str:
+        position = step.get("position", "?")
+        title = step.get("title", "Untitled step")
+        return (
+            f"Step {position} ({title!r}) has no assigned registered skill. "
+            "No built-in skill matches this step automatically; complete it "
+            "manually, assign a supported skill, or re-plan the mission."
+        )
+
     def _evaluate_step(
         self,
         mission_id: str,
@@ -244,13 +253,26 @@ class MissionExecutor:
         params: Dict[str, Any],
     ):
         """Validate a step using its registry-declared permission category."""
-        skill_name = step.get("skill_name")
-        if not skill_name or not self.registry.has(skill_name):
+        raw_skill = step.get("skill_name")
+        skill_name = raw_skill.strip() if isinstance(raw_skill, str) else ""
+        if not skill_name:
+            return {
+                "allowed": False,
+                "approval_required": False,
+                "category": "unassigned",
+                "error_code": "no_skill_assigned",
+                "reason": self._unassigned_skill_message(step),
+            }, params
+        if not self.registry.has(skill_name):
             return {
                 "allowed": False,
                 "approval_required": False,
                 "category": "unknown",
-                "reason": f"Skill {skill_name!r} is not registered.",
+                "error_code": "skill_not_registered",
+                "reason": (
+                    f"Skill {skill_name!r} is not registered in the active "
+                    "skill registry."
+                ),
             }, params
 
         declared = self._declared_category(skill_name)
@@ -360,10 +382,28 @@ class MissionExecutor:
         step: Dict[str, Any],
         evaluation: Dict[str, Any],
     ) -> Dict[str, Any]:
-        skill_name = step.get("skill_name")
+        raw_skill = step.get("skill_name")
+        skill_name = raw_skill.strip() if isinstance(raw_skill, str) else ""
         mission = self.engine.get(step.get("mission_id")) if step.get("mission_id") else None
-        if not skill_name or not self.registry.has(skill_name):
-            message = f"Skill {skill_name!r} is not registered."
+        if not skill_name:
+            message = self._unassigned_skill_message(step)
+            if mission and mission["status"] not in {"completed", "cancelled"}:
+                self.engine.fail_step(
+                    step["id"], message,
+                    verification_outcome="no_skill_assigned",
+                )
+            return self._failure_result(
+                step,
+                "no_skill_assigned",
+                message,
+                evaluation.get("reason", message),
+                skill=None,
+            )
+        if not self.registry.has(skill_name):
+            message = (
+                f"Skill {skill_name!r} is not registered in the active "
+                "skill registry."
+            )
             if mission and mission["status"] not in {"completed", "cancelled"}:
                 self.engine.fail_step(
                     step["id"], message,
@@ -902,15 +942,31 @@ class MissionExecutor:
             )
 
         step_id = prepared["id"]
-        skill_name = prepared.get("skill_name")
+        raw_skill = prepared.get("skill_name")
+        skill_name = raw_skill.strip() if isinstance(raw_skill, str) else ""
         position = prepared["position"]
 
-        if not skill_name or not self.registry.has(skill_name):
-            message = (
-                f"Skill {skill_name!r} is not registered and cannot be "
-                f"executed."
+        if not skill_name:
+            message = self._unassigned_skill_message(prepared)
+            self.engine.fail_step(
+                step_id, message, verification_outcome="no_skill_assigned"
             )
-            self.engine.fail_step(step_id, message)
+            return self._failure_result(
+                prepared,
+                "no_skill_assigned",
+                message,
+                message,
+                skill=None,
+            )
+
+        if not self.registry.has(skill_name):
+            message = (
+                f"Skill {skill_name!r} is not registered in the active "
+                "skill registry."
+            )
+            self.engine.fail_step(
+                step_id, message, verification_outcome="skill_not_registered"
+            )
             return self._failure_result(
                 prepared,
                 "skill_not_registered",
