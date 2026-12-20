@@ -1,4 +1,4 @@
-﻿"""Convert natural-language goals into structured, validated AETHRON missions.
+"""Convert natural-language goals into structured, validated AETHRON missions.
 
 Planning uses AETHRON's :class:`AIProvider` abstraction when a provider is
 supplied (falling back to ``brain.chat_with_model`` only for backward
@@ -95,15 +95,16 @@ class PlanResult:
 
 
 def _build_skills_summary(registry: SkillRegistry) -> str:
-    skills = registry.list_skills()
-    if not skills:
+    capabilities = registry.list_capabilities(available_only=True)
+    if not capabilities:
         return "AVAILABLE SKILLS: (none registered)"
     lines = ["AVAILABLE SKILLS:"]
-    for skill in skills:
-        schema = json.dumps(skill.input_schema, sort_keys=True)
+    for info in capabilities:
+        schema = json.dumps(info["input_schema"], sort_keys=True)
+        req = ", ".join(info["required_params"]) or "none"
         lines.append(
-            f"- {skill.name} [{skill.permission_category}]: "
-            f"{skill.description} | schema={schema}"
+            f"- {info['name']} [{info['permission_category']}]: "
+            f"{info['description']} | required={req} | schema={schema}"
         )
     return "\n".join(lines)
 
@@ -231,33 +232,40 @@ def _parse_and_validate_plan(
         if not isinstance(step_description, str):
             step_description = ""
 
-        # Validate skill_name against registry (never trust unknown skills).
+        # Validate skill_name against registry (never trust unknown/unavailable skills).
         raw_skill = step.get("skill_name")
         skill_name: Optional[str] = None
         if raw_skill is not None and str(raw_skill).strip():
             candidate = str(raw_skill).strip()
-            if effective_registry.has(candidate):
-                skill_name = candidate
-            else:
+            if not effective_registry.has(candidate):
                 warnings.append(
                     f"Step {idx} referenced unregistered skill {candidate!r}; cleared."
                 )
+            elif not effective_registry.is_available(candidate):
+                warnings.append(
+                    f"Step {idx} referenced unavailable skill {candidate!r}; cleared."
+                )
+            else:
+                skill_name = candidate
 
         # Validate input_params strictly against the registered skill schema.
         raw_params = step.get("input_params")
         input_params: Optional[Dict[str, Any]] = None
         if skill_name is not None:
             if raw_params is None:
-                # Leave None if optional/unknown; let executor resolve or ask.
-                if effective_registry.validate_input(skill_name, {}):
-                    input_params = {}
+                ok, normalized, _ = effective_registry.validate_params(skill_name, {})
+                if ok:
+                    input_params = normalized
             elif isinstance(raw_params, dict):
-                if effective_registry.validate_input(skill_name, raw_params):
-                    input_params = raw_params
+                ok, normalized, val_err = effective_registry.validate_params(
+                    skill_name, raw_params
+                )
+                if ok:
+                    input_params = normalized
                 else:
                     warnings.append(
                         f"Step {idx} provided invalid parameters for skill "
-                        f"{skill_name!r}; cleared."
+                        f"{skill_name!r} ({val_err}); cleared."
                     )
             else:
                 warnings.append(

@@ -12,7 +12,13 @@ import re
 from typing import Any, Dict, List, Optional
 
 from core.intelligence.safety import DEFAULT_SAFETY_POLICY, SafetyPolicy, _params_hash
-from core.intelligence.skills.base import SkillResult
+from core.intelligence.skills.base import (
+    ERROR_EXECUTION,
+    ERROR_INVALID_INPUT,
+    ERROR_TIMEOUT,
+    ERROR_UNAVAILABLE,
+    SkillResult,
+)
 from core.intelligence.skills.builtin import register_builtin_skills
 from core.intelligence.skills.registry import SkillRegistry
 from core.missions.mission_engine import MissionEngine
@@ -1003,7 +1009,18 @@ class MissionExecutor:
             )
 
         # Execution failure. Only safe, idempotent read-only actions are
-        # retried, and only up to the bounded limit.
+        # retried on transient execution errors — never on invalid input,
+        # unavailability, or destructive/external actions.
+        err_category = result.error_category or ERROR_EXECUTION
+        if err_category == ERROR_TIMEOUT:
+            v_outcome = "timeout"
+        elif err_category == ERROR_UNAVAILABLE:
+            v_outcome = "unavailable"
+        elif err_category == ERROR_INVALID_INPUT:
+            v_outcome = "invalid_input"
+        else:
+            v_outcome = "failed"
+
         retry_count = prepared.get("retry_count", 0) or 0
         category = evaluation.get(
             "category"
@@ -1012,6 +1029,7 @@ class MissionExecutor:
         )
         can_retry = (
             category == "read_only"
+            and err_category not in (ERROR_INVALID_INPUT, ERROR_UNAVAILABLE)
             and retry_count < MAX_STEP_RETRIES
         )
 
@@ -1023,6 +1041,7 @@ class MissionExecutor:
                 "position": position,
                 "skill": skill_name,
                 "error": result.error,
+                "error_category": err_category,
                 "retry_count": retry_count + 1,
                 "message": (
                     f"Step {position} ({skill_name}) failed, retrying "
@@ -1038,7 +1057,7 @@ class MissionExecutor:
         self.engine.fail_step(
             step_id,
             result.error or "Execution failed.",
-            verification_outcome="failed",
+            verification_outcome=v_outcome,
             fail_mission=not is_optional,
         )
         self._block_downstream_steps(
@@ -1051,7 +1070,8 @@ class MissionExecutor:
                 "step_id": step_id,
                 "position": position,
                 "skill": skill_name,
-                "reason": "execution_failed",
+                "reason": v_outcome,
+                "error_category": err_category,
                 "error": result.error,
                 "message": message,
             }
@@ -1063,13 +1083,15 @@ class MissionExecutor:
                 mission_id, override_status="failed", override_outcome=outcome
             )
             self.engine.update_mission_report(mission_id, report, outcome=outcome)
-        return self._failure_result(
+        failure_payload = self._failure_result(
             prepared,
-            "execution_failed",
+            v_outcome if v_outcome in ("timeout", "unavailable", "invalid_input") else "execution_failed",
             message,
             result.error,
             skill=skill_name,
         )
+        failure_payload["error_category"] = err_category
+        return failure_payload
 
     def _run_skill(self, skill_name: Optional[str],
                    params: Dict[str, Any]) -> SkillResult:
