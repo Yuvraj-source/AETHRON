@@ -77,10 +77,69 @@ _MEMORY_FRAMES = {
 }
 
 # Mission / task framing.
-_TASK_FRAMES = {
-    "plan", "mission", "task", "create a plan", "make a plan", "steps to",
-    "how do i", "help me plan", "organize", "schedule",
-}
+_TASK_FRAMES = (
+    "plan a mission", "create a mission", "plan mission", "create mission",
+    "plan a workflow", "create a workflow", "workflow to",
+    "help me plan", "help me organize", "organize this task",
+    "create a plan", "make a plan", "steps to",
+    "plan", "mission", "task", "organize", "schedule",
+)
+
+# Phrases that look like task framing but are pure informational questions.
+_INFORMATIONAL_HOW_TO = re.compile(
+    r"^\s*how\s+(?:do\s+i|to|can\s+i)\b", re.IGNORECASE
+)
+
+# Multi-step sequential goal phrasing (e.g. "check the system, then prepare...").
+_MULTI_STEP_GOAL_RE = re.compile(
+    r"\b(?:first\b.*\bthen|check\b.*,\s*then|and\s+then\s+(?:prepare|plan|create|open|run|check))\b",
+    re.IGNORECASE,
+)
+
+# Mission lifecycle commands (checked before follow-up detection so history
+# containing "this"/"that"/"it" cannot hijack explicit mission control).
+_MISSION_COMMAND_PATTERNS = (
+    ("recover", re.compile(r"^(?:recover|restore)\s+(?:interrupted\s+)?missions?\b[?.!]*$", re.IGNORECASE)),
+    ("list_active", re.compile(r"^(?:what|which|show|list)\s+(?:missions?\s+(?:are|is)\s+(?:running|active)|(?:running|active)\s+missions?)\b[?.!]*$", re.IGNORECASE)),
+    ("list_attention", re.compile(r"^(?:what|which|show|list)\s+missions?\s+(?:need|needs|are\s+waiting|awaiting|blocked|paused)\b[?.!]*$", re.IGNORECASE)),
+    ("list", re.compile(r"^(?:list|show|my)\s+missions?\b[?.!]*$", re.IGNORECASE)),
+    ("why_blocked", re.compile(r"^why\s+is\s+(?:my|the|that)?\s*mission\s+(?:blocked|paused|waiting|stopped|failing|failed)\b[?.!]*$", re.IGNORECASE)),
+    ("report", re.compile(r"^(?:mission\s+report|report\s+(?:on|for)\s+(?:my|the|that)?\s*mission)\b(?:\s+(.+?))?[?.!]*$", re.IGNORECASE)),
+    ("status", re.compile(r"^(?:mission\s+status|(?:status|progress)\s+(?:of|for)\s+(?:my|the|that)?\s*mission|how\s+is\s+(?:my|the|that)\s*mission(?:\s+going)?)\b(?:\s+(.+?))?[?.!]*$", re.IGNORECASE)),
+    ("approve_step", re.compile(r"^approve\s+step\s+(\d+)(?:\s+(?:for|of|in)\s+mission\s+(.+?))?[?.!]*$", re.IGNORECASE)),
+    ("resume", re.compile(r"^(?:resume|continue)\s+(?:my\s+|the\s+|that\s+)?(?:paused\s+)?mission(?:\s+(.+?))?[?.!]*$", re.IGNORECASE)),
+    ("start", re.compile(r"^(?:start|run|execute)\s+(?:my\s+|the\s+|that\s+)?mission(?:\s+(.+?))?[?.!]*$", re.IGNORECASE)),
+    ("pause", re.compile(r"^pause\s+(?:my\s+|the\s+|that\s+)?mission(?:\s+(.+?))?[?.!]*$", re.IGNORECASE)),
+    ("cancel", re.compile(r"^(?:cancel|abort|stop)\s+(?:my\s+|the\s+|that\s+)?mission(?:\s+(.+?))?[?.!]*$", re.IGNORECASE)),
+    ("plan", re.compile(r"^(?:plan|create)\s+(?:a\s+)?mission(?:\s+to|\s+for)?\s+(.+)$", re.IGNORECASE)),
+)
+
+
+def detect_mission_command(user_input: str) -> Optional[dict]:
+    """Detect an explicit mission lifecycle command.
+
+    Returns ``{"action": ..., "target": ..., "step_position": ...}`` or
+    ``None`` when the input is not a mission lifecycle command.
+    """
+    if not isinstance(user_input, str) or not user_input.strip():
+        return None
+    text = user_input.strip()
+    for action, pattern in _MISSION_COMMAND_PATTERNS:
+        match = pattern.match(text)
+        if not match:
+            continue
+        if action == "approve_step":
+            return {
+                "action": action,
+                "step_position": int(match.group(1)),
+                "target": (match.group(2) or "").strip() or None,
+            }
+        target = None
+        if match.lastindex and match.lastindex >= 1:
+            raw_target = (match.group(1) or "").strip()
+            target = raw_target or None
+        return {"action": action, "target": target, "step_position": None}
+    return None
 
 
 @dataclass
@@ -147,7 +206,25 @@ class IntentClassifier:
                 keywords_matched=mem[2],
             )
 
-        # 3. Follow-up question (references prior conversation).
+        # 3. Explicit mission lifecycle commands or strong goal/task framing
+        # must not be hijacked by follow-up detection when context exists.
+        if detect_mission_command(text) is not None:
+            return IntentClassification(
+                TASK_MISSION_REQUEST, 0.92,
+                "Matched explicit mission lifecycle command.",
+                is_action=False, requires_clarification=False,
+                keywords_matched=["mission_command"],
+            )
+
+        strong_task = self._match_strong_task(lower)
+        if strong_task:
+            return IntentClassification(
+                TASK_MISSION_REQUEST, strong_task[1], strong_task[0],
+                is_action=False, requires_clarification=False,
+                keywords_matched=strong_task[2],
+            )
+
+        # 4. Follow-up question (references prior conversation).
         if conversation_context:
             fup = self._detect_follow_up(lower, conversation_context)
             if fup:
@@ -157,7 +234,7 @@ class IntentClassifier:
                     keywords_matched=fup[2],
                 )
 
-        # 4. Advice / decision support.
+        # 5. Advice / decision support.
         advice = self._match_patterns(lower, _ADVICE_FRAMES, "advice keyword")
         if advice:
             return IntentClassification(
@@ -166,7 +243,7 @@ class IntentClassifier:
                 keywords_matched=advice[2],
             )
 
-        # 5. Research request.
+        # 6. Research request.
         research = self._match_patterns(lower, _RESEARCH_FRAMES, "research keyword")
         if research:
             return IntentClassification(
@@ -175,16 +252,19 @@ class IntentClassifier:
                 keywords_matched=research[2],
             )
 
-        # 6. Task / mission request.
-        task = self._match_patterns(lower, _TASK_FRAMES, "task keyword")
-        if task:
-            return IntentClassification(
-                TASK_MISSION_REQUEST, task[1], task[0],
-                is_action=False, requires_clarification=False,
-                keywords_matched=task[2],
+        # 7. Task / mission request (softer framing; skip pure "how do i" Qs).
+        if not _INFORMATIONAL_HOW_TO.match(lower):
+            task = self._match_patterns_word_boundary(
+                lower, _TASK_FRAMES, "task keyword"
             )
+            if task:
+                return IntentClassification(
+                    TASK_MISSION_REQUEST, task[1], task[0],
+                    is_action=False, requires_clarification=False,
+                    keywords_matched=task[2],
+                )
 
-        # 7. Direct tool / skill request (action intent).
+        # 8. Direct tool / skill request (action intent).
         action = self._match_direct_action(lower)
         if action:
             reasoning, confidence, keywords, is_action, needs_clarification = action
@@ -249,7 +329,7 @@ class IntentClassifier:
         return None
 
     def _match_patterns(
-        self, lower: str, frames: set, label: str
+        self, lower: str, frames: Sequence[str], label: str
     ) -> Optional[tuple]:
         matched = [f for f in frames if f in lower]
         if not matched:
@@ -260,6 +340,47 @@ class IntentClassifier:
             confidence,
             matched,
         )
+
+    def _match_patterns_word_boundary(
+        self, lower: str, frames: Sequence[str], label: str
+    ) -> Optional[tuple]:
+        matched = [
+            f for f in frames
+            if re.search(rf"\b{re.escape(f)}\b", lower)
+        ]
+        if not matched:
+            return None
+        confidence = min(0.5 + 0.1 * len(matched), 0.95)
+        return (
+            f"Matched {label}(s): {', '.join(matched)}.",
+            confidence,
+            matched,
+        )
+
+    def _match_strong_task(self, lower: str) -> Optional[tuple]:
+        """Match unmistakable mission/workflow planning requests."""
+        if _INFORMATIONAL_HOW_TO.match(lower):
+            return None
+        strong_phrases = (
+            "plan a mission", "create a mission", "plan mission",
+            "create mission", "plan a workflow", "create a workflow",
+            "help me plan", "help me organize", "organize this task",
+            "create a plan", "make a plan", "prepare the next steps",
+        )
+        matched = [p for p in strong_phrases if p in lower]
+        if matched:
+            return (
+                f"Matched strong mission/goal phrase(s): {', '.join(matched)}.",
+                0.88,
+                matched,
+            )
+        if _MULTI_STEP_GOAL_RE.search(lower):
+            return (
+                "Matched multi-step goal phrasing.",
+                0.82,
+                ["multi_step_goal"],
+            )
+        return None
 
     def _match_direct_action(self, lower: str) -> Optional[tuple]:
         """Match direct action verbs.
@@ -287,7 +408,10 @@ class IntentClassifier:
 
         # Direct action: the user wants something done now.
         has_target = bool(re.search(
-            r"\b(notepad|calculator|paint|file|email|message|document|laptop|phone|app)\b", lower
+            r"\b(notepad|calculator|paint|file|email|message|document|laptop|"
+            r"phone|app|battery|wifi|volume|screenshot|screen|folder|"
+            r"downloads|documents|desktop|pictures|youtube|github|google|"
+            r"system|status|time|date|memory|memories|mission)\b", lower
         ))
         needs_clarification = not has_target
 

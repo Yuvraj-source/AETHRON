@@ -12,7 +12,7 @@ state, or capabilities because those live here, not in the provider.
 from __future__ import annotations
 
 import re
-from typing import Any, List, Optional
+from typing import List, Optional
 
 from core.intelligence.clarification import ClarificationHandler
 from core.intelligence.context import ContextAssembler
@@ -20,18 +20,16 @@ from core.intelligence.conversation_state import ConversationState
 from core.intelligence.identity import (
     AethronIdentity,
     DEFAULT_IDENTITY,
-    EXTRACTION_PROMPT,
     is_greeting,
     greeting_response,
 )
 from core.intelligence.intent import (
     IntentClassifier,
-    classify_intent,
     RESEARCH_REQUEST,
-    TOOL_SKILL_REQUEST,
+    TASK_MISSION_REQUEST,
+    detect_mission_command,
 )
 from core.intelligence.providers.base import (
-    AIMessage,
     AIProvider,
     AIProviderCapability,
     ProviderCapabilityError,
@@ -40,6 +38,12 @@ from core.intelligence.providers.base import (
 )
 from core.intelligence.references import ReferenceResolver
 from core.intelligence.safety import DEFAULT_SAFETY_POLICY, SafetyPolicy
+from core.intelligence.skills.builtin import register_builtin_skills
+from core.intelligence.skills.registry import SkillRegistry
+from core.missions.mission_commands import _format_mission, _resolve_mission_id
+from core.missions.mission_engine import MissionEngine
+from core.missions.mission_executor import MissionExecutor
+from core.missions.mission_planner import plan_mission_result
 
 # Memory store is the persistent SQLite layer. Imported here (not in the
 # provider) so memory remains owned by AETHRON Core.
@@ -58,6 +62,9 @@ class AethronOrchestrator:
         provider: Optional[AIProvider] = None,
         identity: Optional[AethronIdentity] = None,
         safety: Optional[SafetyPolicy] = None,
+        mission_engine: Optional[MissionEngine] = None,
+        skill_registry: Optional[SkillRegistry] = None,
+        mission_executor: Optional[MissionExecutor] = None,
     ) -> None:
         self.provider = provider
         self.identity = identity or DEFAULT_IDENTITY
@@ -74,6 +81,38 @@ class AethronOrchestrator:
             ai_provider=None,  # Set lazily when provider is resolved.
         )
         self._last_research_sources: List[dict] = []
+        # Mission stack is initialized lazily unless injected so ordinary
+        # chat/greeting paths do not open data/aethron_missions.db unnecessarily.
+        self._mission_engine = mission_engine
+        self._skill_registry = skill_registry
+        self._mission_executor = mission_executor
+        self._pending_goal_mission_id: Optional[str] = None
+
+    def _get_skill_registry(self) -> SkillRegistry:
+        if self._skill_registry is None:
+            if self._mission_executor is not None:
+                self._skill_registry = self._mission_executor.registry
+            else:
+                self._skill_registry = register_builtin_skills()
+        return self._skill_registry
+
+    def _get_mission_engine(self) -> MissionEngine:
+        if self._mission_engine is None:
+            if self._mission_executor is not None:
+                self._mission_engine = self._mission_executor.engine
+            else:
+                self._mission_engine = MissionEngine()
+        return self._mission_engine
+
+    def _get_mission_executor(self) -> MissionExecutor:
+        if self._mission_executor is None:
+            self._mission_executor = MissionExecutor(
+                engine=self._get_mission_engine(),
+                safety=self.safety,
+                registry=self._get_skill_registry(),
+                provider=self.provider,
+            )
+        return self._mission_executor
 
     # -- provider resolution ---------------------------------------------
 
@@ -97,6 +136,8 @@ class AethronOrchestrator:
         if provider is not None and not isinstance(provider, AIProvider):
             raise TypeError("provider must be an instance of AIProvider.")
         self.provider = provider
+        if self._mission_executor is not None:
+            self._mission_executor.provider = provider
 
     # -- public API ------------------------------------------------------
 
@@ -129,6 +170,34 @@ class AethronOrchestrator:
             self.conversation.record_assistant(response)
             return response
 
+        # Explicit mission lifecycle commands (status/list/resume/pause/cancel/
+        # approve/recover/why-blocked) are handled by Core directly without
+        # requiring an LLM round-trip.
+        mission_cmd = detect_mission_command(user_message)
+        if mission_cmd is not None and mission_cmd["action"] != "plan":
+            response = self._handle_mission_command(mission_cmd)
+            self._record_interaction(user_message, response)
+            self.conversation.record_user(user_message)
+            self.conversation.record_assistant(response)
+            self._last_response = response
+            return response
+
+        # Pending goal clarification follow-up (multi-turn intake).
+        if self._pending_goal_mission_id and mission_cmd is None:
+            lower_msg = user_message.lower().strip()
+            if lower_msg in {"cancel", "never mind", "nevermind", "forget it", "stop"}:
+                try:
+                    self._get_mission_engine().cancel(self._pending_goal_mission_id)
+                except Exception:
+                    pass
+                self._pending_goal_mission_id = None
+                response = "Okay, I cancelled that pending mission draft."
+                self._record_interaction(user_message, response)
+                self.conversation.record_user(user_message)
+                self.conversation.record_assistant(response)
+                self._last_response = response
+                return response
+
         provider = self._resolve_provider()
 
         if not provider.is_available():
@@ -142,8 +211,15 @@ class AethronOrchestrator:
         recent = self.get_recent_messages(limit=self.conversation.history_limit)
         self.conversation.load_from_messages(recent)
 
-        # Classify intent using recent conversation context.
+        # If we were waiting for clarification on a pending mission goal,
+        # combine the original goal with the user's clarification answer.
         recent_contents = [m["content"] for m in recent]
+        if self._pending_goal_mission_id:
+            return self._handle_clarification_reply(
+                user_message, recent_contents, provider
+            )
+
+        # Classify intent using recent conversation context.
         intent = self._intent_classifier.classify(
             user_message, conversation_context=recent_contents
         )
@@ -151,12 +227,25 @@ class AethronOrchestrator:
         # Resolve references against conversation context.
         reference = self._reference_resolver.resolve(user_message)
 
+        # Explicit mission planning requests and natural-language goals.
+        if (mission_cmd and mission_cmd["action"] == "plan") or intent.intent == TASK_MISSION_REQUEST:
+            goal = (
+                mission_cmd["target"]
+                if mission_cmd and mission_cmd.get("target")
+                else user_message
+            )
+            return self._handle_mission_goal(goal, user_message, recent_contents, provider)
+
         # Evaluate whether clarification is needed before proceeding.
         clarification = self._clarification_handler.evaluate(
             intent=intent,
             reference=reference,
+            recent_context=recent_contents,
         )
         if clarification.needs_clarification:
+            self._record_interaction(user_message, clarification.question)
+            self.conversation.record_user(user_message)
+            self.conversation.record_assistant(clarification.question)
             return clarification.question
 
         # Research requests (Phase 2.9): route through the research engine
@@ -167,14 +256,19 @@ class AethronOrchestrator:
                 user_message, recent_contents, provider
             )
 
-        # Build extra conversational context from resolved references.
-        extra_context = None
+        # Build extra conversational context from resolved references and any
+        # active missions already loaded in this Core session.
+        extra_parts: List[str] = []
         if reference and reference.resolved:
-            extra_context = (
+            extra_parts.append(
                 f"The user's reference was resolved to '{reference.resolved}' "
                 f"(confidence {reference.confidence:.0%}). "
                 "Use this to understand what the user is referring to."
             )
+        mission_context = self._active_mission_context()
+        if mission_context:
+            extra_parts.append(mission_context)
+        extra_context = "\n\n".join(extra_parts) if extra_parts else None
 
         # Assemble context: identity (system prompt), summaries, memories,
         # recent conversation history, and resolved reference context.
@@ -215,6 +309,285 @@ class AethronOrchestrator:
 
         self._last_response = content
         return content
+
+    # -- mission orchestration (Phase 2.13) -------------------------------
+
+    def _active_mission_context(self) -> Optional[str]:
+        """Summarize active missions only when an engine is already loaded."""
+        if self._mission_engine is None and self._mission_executor is None:
+            return None
+        try:
+            active = self._get_mission_engine().get_active(limit=5)
+        except Exception:
+            return None
+        if not active:
+            return None
+        lines = ["Active Core missions:"]
+        for m in active:
+            lines.append(
+                f"- {m['title']} [status={m['status']}] (ID: {m['id']})"
+            )
+        return "\n".join(lines)
+
+    def _select_mission_for_action(
+        self,
+        target: Optional[str],
+        preferred_statuses: Optional[set] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Resolve a mission ID from an explicit reference or status context.
+
+        Returns ``(mission_id, error_or_disambiguation_message)``.
+        """
+        engine = self._get_mission_engine()
+        if target:
+            resolved = _resolve_mission_id(target, engine)
+            if resolved:
+                return resolved, None
+            return None, f"I couldn't find a mission matching '{target}'."
+
+        candidates = engine.list(limit=20)
+        if preferred_statuses:
+            filtered = [m for m in candidates if m["status"] in preferred_statuses]
+            if len(filtered) == 1:
+                return filtered[0]["id"], None
+            if len(filtered) > 1:
+                opts = "\n".join(
+                    f"- {m['title']} | {m['status']} | ID: {m['id']}"
+                    for m in filtered[:5]
+                )
+                return None, f"Multiple missions match. Please specify which ID:\n{opts}"
+            return None, None
+
+        if len(candidates) == 1:
+            return candidates[0]["id"], None
+        if len(candidates) > 1:
+            return candidates[0]["id"], None
+        return None, "You don't have any saved missions yet."
+
+    def _handle_mission_goal(
+        self,
+        goal: str,
+        user_message: str,
+        recent_contents: List[str],
+        provider: AIProvider,
+    ) -> str:
+        """Convert a natural-language goal into a validated mission or clarify."""
+        engine = self._get_mission_engine()
+        executor = self._get_mission_executor()
+        executor.provider = provider
+
+        result = plan_mission_result(
+            goal,
+            engine=engine,
+            provider=provider,
+            registry=executor.registry,
+            safety=self.safety,
+            context=recent_contents,
+            source="conversation",
+        )
+
+        if result.needs_clarification:
+            if result.draft_mission:
+                self._pending_goal_mission_id = result.draft_mission["id"]
+            lines = ["Before I finalize that mission plan, could you clarify:"]
+            for question in result.clarifying_questions:
+                lines.append(f"- {question}")
+            response = "\n".join(lines)
+        elif result.error or result.mission is None:
+            response = (
+                "I couldn't create a validated mission plan for that goal. "
+                f"{result.error or 'Please try rephrasing with more detail.'}"
+            )
+        else:
+            self._pending_goal_mission_id = None
+            response = _format_mission(result.mission, warnings=result.warnings)
+            response += (
+                f"\n\nSay 'start mission {result.mission['id']}' when you want "
+                "me to execute permitted steps."
+            )
+
+        self._record_interaction(user_message, response)
+        self.conversation.record_user(user_message)
+        self.conversation.record_assistant(response)
+        self._last_response = response
+        return response
+
+    def _handle_clarification_reply(
+        self,
+        user_message: str,
+        recent_contents: List[str],
+        provider: AIProvider,
+    ) -> str:
+        """Resume planning a pending ``awaiting_clarification`` mission."""
+        draft_id = self._pending_goal_mission_id
+        engine = self._get_mission_engine()
+        draft = engine.get(draft_id) if draft_id else None
+
+        if not draft or draft["status"] != "awaiting_clarification":
+            self._pending_goal_mission_id = None
+            return self._handle_mission_goal(
+                user_message, user_message, recent_contents, provider
+            )
+
+        orig_goal = draft.get("goal_text") or draft.get("description") or ""
+        combined_goal = f"{orig_goal}\nClarification from user: {user_message}"
+        engine.record_event(
+            draft_id, "clarification_answered", actor="user",
+            detail={"answer": user_message},
+        )
+        engine.cancel(draft_id)
+        self._pending_goal_mission_id = None
+        return self._handle_mission_goal(
+            combined_goal, user_message, recent_contents, provider
+        )
+
+    def _handle_mission_command(self, cmd: dict) -> str:
+        """Execute an explicit conversational mission lifecycle command."""
+        action = cmd["action"]
+        target = cmd.get("target")
+        engine = self._get_mission_engine()
+        executor = self._get_mission_executor()
+
+        if action == "list":
+            missions = engine.list(limit=10)
+            if not missions:
+                return "You don't have any saved missions yet."
+            lines = ["Your recent missions:"]
+            for m in missions:
+                outcome = m.get("outcome") or ""
+                out_str = f" ({outcome})" if outcome and outcome != m["status"] else ""
+                lines.append(f"- {m['title']} | {m['status']}{out_str} | ID: {m['id']}")
+            return "\n".join(lines)
+
+        if action == "list_active":
+            active = engine.get_active(limit=10)
+            if not active:
+                return "No missions are currently active."
+            lines = ["Active missions:"]
+            for m in active:
+                lines.append(f"- {m['title']} | {m['status']} | ID: {m['id']}")
+            return "\n".join(lines)
+
+        if action == "list_attention":
+            attention = engine.get_needing_attention(limit=10)
+            if not attention:
+                return "No missions currently need attention."
+            lines = ["Missions needing attention:"]
+            for m in attention:
+                lines.append(f"- {m['title']} | {m['status']} | ID: {m['id']}")
+            return "\n".join(lines)
+
+        if action == "recover":
+            recovered = engine.recover()
+            if not recovered:
+                return "No interrupted running missions needed recovery."
+            return (
+                f"Recovered {len(recovered)} interrupted mission(s) and paused "
+                "them for review. Any previous step approvals were cleared."
+            )
+
+        if action == "why_blocked":
+            attention = engine.get_needing_attention(limit=5)
+            if not attention:
+                return "None of your missions are currently blocked or waiting."
+            return "\n\n".join(
+                executor.format_progress_report(m["id"]) for m in attention[:3]
+            )
+
+        if action == "status":
+            mission_id, err = self._select_mission_for_action(target)
+            if err or not mission_id:
+                return err or "I couldn't find that mission."
+            return executor.format_progress_report(mission_id)
+
+        if action == "report":
+            mission_id, err = self._select_mission_for_action(target)
+            if err or not mission_id:
+                return err or "I couldn't find that mission."
+            return executor.format_final_report(mission_id)
+
+        if action == "approve_step":
+            position = cmd.get("step_position")
+            mission_id, err = self._select_mission_for_action(
+                target, preferred_statuses={"waiting_for_approval", "planned", "paused"}
+            )
+            if err:
+                return err
+            if not mission_id:
+                return "No mission is currently waiting for approval."
+            approval = executor.approve_step_by_position(mission_id, int(position))
+            if "error" in approval:
+                return approval["error"]
+            return (
+                f"{approval['message']} "
+                f"Say 'resume mission {mission_id}' to continue."
+            )
+
+        if action == "start":
+            mission_id, err = self._select_mission_for_action(
+                target, preferred_statuses={"queued", "planned", "waiting_for_approval", "paused"}
+            )
+            if err:
+                return err
+            if not mission_id:
+                return "No mission is ready to start."
+            result = executor.execute_mission(mission_id)
+            report = executor.format_progress_report(mission_id)
+            msg = result.get("message") or ""
+            return f"{msg}\n\n{report}" if msg else report
+
+        if action == "resume":
+            mission_id, err = self._select_mission_for_action(
+                target,
+                preferred_statuses={"paused", "waiting_for_approval", "blocked", "running"},
+            )
+            if err:
+                return err
+            if not mission_id:
+                return "No paused mission was found to resume."
+            mission = engine.get(mission_id)
+            if mission and mission["status"] == "paused":
+                try:
+                    engine.start(mission_id)
+                except ValueError as exc:
+                    return (
+                        f"Cannot resume yet: {exc}\n\n"
+                        f"{executor.format_progress_report(mission_id)}"
+                    )
+            result = executor.execute_mission(mission_id)
+            report = executor.format_progress_report(mission_id)
+            msg = result.get("message") or ""
+            return f"{msg}\n\n{report}" if msg else report
+
+        if action == "pause":
+            mission_id, err = self._select_mission_for_action(
+                target, preferred_statuses={"running", "waiting_for_approval", "planned", "queued"}
+            )
+            if err:
+                return err
+            if not mission_id:
+                return "No active mission was found to pause."
+            engine.pause(mission_id)
+            return f"Mission paused (ID: {mission_id})."
+
+        if action == "cancel":
+            mission_id, err = self._select_mission_for_action(
+                target,
+                preferred_statuses={
+                    "queued", "planned", "awaiting_clarification",
+                    "waiting_for_approval", "running", "paused", "blocked",
+                },
+            )
+            if err:
+                return err
+            if not mission_id:
+                return "No active mission was found to cancel."
+            engine.cancel(mission_id)
+            if self._pending_goal_mission_id == mission_id:
+                self._pending_goal_mission_id = None
+            return f"Mission cancelled (ID: {mission_id})."
+
+        return "I didn't recognize that mission command."
 
     # -- research handling (Phase 2.9) ------------------------------------
 
