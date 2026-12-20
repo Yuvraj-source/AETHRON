@@ -1,14 +1,12 @@
-"""AETHRON Desktop v1.1 — refined dark metallic tkinter assistant interface.
+"""AETHRON Desktop — Phase 3.4 Premium Cinematic UI.
 
-UI presentation layer only. All intelligence, provider switching, mission
-management, safety enforcement, and voice execution are delegated to
-:class:`desktop.controller.DesktopController`, which runs blocking work off
-the UI thread and publishes events consumed via ``root.after()``.
+Presentation layer only. All intelligence, provider switching, mission
+orchestration, safety gating, and voice execution stay inside
+:class:`desktop.controller.DesktopController` and the existing AETHRON Core.
 """
 
 from __future__ import annotations
 
-import math
 import tkinter as tk
 from tkinter import simpledialog, ttk
 from typing import Any, Dict, List, Optional
@@ -25,211 +23,22 @@ from desktop.controller import (
     STATE_UNAVAILABLE,
     STATE_WAITING_APPROVAL,
 )
+from desktop.energy_core import EnergyCoreCanvas, SoundwaveCanvas
 from desktop.settings import VALID_PROVIDERS, VALID_THEMES, VALID_VOICE_MODES
-from desktop.theme import ThemePalette, get_theme, state_color
+from desktop.theme import ThemePalette, get_theme, state_color, state_label
 
 FONT_FAMILY = "Segoe UI"
 POLL_INTERVAL_MS = 60
-ORB_ACTIVE_MS = 50
-ORB_IDLE_MS = 70
-ORB_MINIMIZED_MS = 350
+CORE_ACTIVE_MS = 45
+CORE_IDLE_MS = 68
+CORE_MINIMIZED_MS = 350
 MISSION_POLL_MS = 15000
 
-
-class _OrbCanvas(tk.Canvas):
-    """Distinct code-drawn AETHRON presence emblem reflecting real state.
-
-    Geometry per state (restrained, metallic, non-cluttered):
-      * ready                — calm breathing halo + precision outer arc ticks
-      * thinking             — counter-rotating dual orbital arcs + moving nodes
-      * listening            — expanding concentric audio-wave rings
-      * speaking             — symmetric rhythmic harmonic bars around core
-      * executing_mission    — stepped rotating progress arcs
-      * waiting_for_approval — steady breathing double-halo pulse
-      * error / unavailable  — restrained split alert ring + dim core
-    """
-
-    def __init__(self, master: tk.Misc, palette: ThemePalette, size: int = 52) -> None:
-        super().__init__(
-            master,
-            width=size,
-            height=size,
-            bg=palette.bg_header,
-            highlightthickness=0,
-            bd=0,
-        )
-        self._palette = palette
-        self._size = size
-        self._phase = 0.0
-        self._angle = 0.0
-        self._intensity = 0.0
-        self._state = STATE_READY
-        self._color = state_color(palette, STATE_READY)
-        self._draw()
-
-    @property
-    def current_state(self) -> str:
-        return self._state
-
-    def set_palette(self, palette: ThemePalette) -> None:
-        self._palette = palette
-        self.configure(bg=palette.bg_header)
-        self._color = state_color(palette, self._state)
-        self._draw()
-
-    def set_state(self, state: str) -> None:
-        self._state = state
-        self._color = state_color(self._palette, state)
-
-    def tick(self) -> None:
-        active = self._state != STATE_READY
-        target_intensity = 1.0 if active else 0.0
-        self._intensity += (target_intensity - self._intensity) * 0.14
-        phase_speed = 0.24 if active else 0.07
-        angle_speed = 6.0 if self._state in (STATE_THINKING, STATE_EXECUTING_MISSION) else 1.2
-        self._phase = (self._phase + phase_speed) % (2.0 * math.pi)
-        self._angle = (self._angle + angle_speed) % 360.0
-        self._draw()
-
-    def _draw(self) -> None:
-        self.delete("all")
-        c = self._size / 2.0
-        p = self._palette
-        pulse = (math.sin(self._phase) + 1.0) / 2.0
-        s = self._state
-
-        # Subtle metallic base disc
-        base_r = c - 3.0
-        self.create_oval(
-            c - base_r, c - base_r, c + base_r, c + base_r,
-            fill=p.bg_card,
-            outline=p.border,
-            width=1.0,
-        )
-
-        if s == STATE_THINKING:
-            r1 = c - 5.5
-            r2 = c - 10.0
-            self.create_arc(
-                c - r1, c - r1, c + r1, c + r1,
-                start=self._angle, extent=105, style="arc",
-                outline=self._color, width=2.0,
-            )
-            self.create_arc(
-                c - r1, c - r1, c + r1, c + r1,
-                start=(self._angle + 180) % 360, extent=80, style="arc",
-                outline=p.accent_violet, width=1.6,
-            )
-            self.create_arc(
-                c - r2, c - r2, c + r2, c + r2,
-                start=(-self._angle * 1.4) % 360, extent=140, style="arc",
-                outline=self._color, width=1.5,
-            )
-            # Orbiting precision node
-            rad = math.radians(self._angle)
-            nx = c + math.cos(rad) * r1
-            ny = c - math.sin(rad) * r1
-            self.create_oval(nx - 2.2, ny - 2.2, nx + 2.2, ny + 2.2, fill=p.text_primary, outline="")
-            core_r = 5.0 + pulse * 1.6
-            self.create_oval(
-                c - core_r, c - core_r, c + core_r, c + core_r,
-                fill=self._color, outline="",
-            )
-            return
-
-        if s == STATE_LISTENING:
-            wave1 = 10.0 + ((self._phase / (2.0 * math.pi)) * 12.0)
-            wave2 = 10.0 + ((((self._phase / (2.0 * math.pi)) + 0.5) % 1.0) * 12.0)
-            for wr in (wave1, wave2):
-                if wr <= base_r - 0.5:
-                    self.create_oval(
-                        c - wr, c - wr, c + wr, c + wr,
-                        outline=self._color, width=1.4,
-                    )
-            core_r = 6.5 + pulse * 1.2
-            self.create_oval(
-                c - core_r, c - core_r, c + core_r, c + core_r,
-                fill=p.accent_glow, outline=self._color, width=2.0,
-            )
-            self.create_oval(c - 3.0, c - 3.0, c + 3.0, c + 3.0, fill=self._color, outline="")
-            return
-
-        if s == STATE_SPEAKING:
-            bars = (-10, -5, 0, 5, 10)
-            for idx, dx in enumerate(bars):
-                amp = 4.0 + abs(math.sin(self._phase * 1.4 + idx * 0.9)) * 9.0
-                self.create_line(
-                    c + dx, c - amp, c + dx, c + amp,
-                    fill=self._color if idx % 2 == 0 else p.accent,
-                    width=2.6,
-                    capstyle="round",
-                )
-            return
-
-        if s == STATE_EXECUTING_MISSION:
-            r1 = c - 6.0
-            for offset in (0, 120, 240):
-                self.create_arc(
-                    c - r1, c - r1, c + r1, c + r1,
-                    start=(self._angle + offset) % 360, extent=75,
-                    style="arc", outline=self._color, width=2.2,
-                )
-            self.create_oval(c - 7.5, c - 7.5, c + 7.5, c + 7.5, fill=p.accent_glow, outline=self._color, width=1.2)
-            self.create_oval(c - 3.2, c - 3.2, c + 3.2, c + 3.2, fill=self._color, outline="")
-            return
-
-        if s == STATE_WAITING_APPROVAL:
-            r1 = c - 6.0 - pulse * 1.4
-            self.create_oval(
-                c - r1, c - r1, c + r1, c + r1,
-                outline=self._color, width=2.0,
-            )
-            d = 7.5 + pulse * 1.0
-            self.create_polygon(
-                c, c - d, c + d, c, c, c + d, c - d, c,
-                fill=p.accent_glow, outline=self._color, width=1.6,
-            )
-            self.create_oval(c - 2.4, c - 2.4, c + 2.4, c + 2.4, fill=self._color, outline="")
-            return
-
-        if s in (STATE_ERROR, STATE_UNAVAILABLE):
-            r1 = c - 6.0
-            self.create_arc(
-                c - r1, c - r1, c + r1, c + r1,
-                start=20, extent=140, style="arc",
-                outline=self._color, width=2.0,
-            )
-            self.create_arc(
-                c - r1, c - r1, c + r1, c + r1,
-                start=200, extent=140, style="arc",
-                outline=self._color, width=2.0,
-            )
-            self.create_line(c - 5.0, c - 5.0, c + 5.0, c + 5.0, fill=self._color, width=2.0, capstyle="round")
-            self.create_line(c + 5.0, c - 5.0, c - 5.0, c + 5.0, fill=self._color, width=2.0, capstyle="round")
-            return
-
-        # Default: READY — calm metallic breathing core with precision arcs
-        outer_r = c - 5.5 + pulse * 0.9
-        self.create_arc(
-            c - outer_r, c - outer_r, c + outer_r, c + outer_r,
-            start=self._angle, extent=90, style="arc",
-            outline=p.accent_dim, width=1.5,
-        )
-        self.create_arc(
-            c - outer_r, c - outer_r, c + outer_r, c + outer_r,
-            start=(self._angle + 180) % 360, extent=90, style="arc",
-            outline=p.accent_dim, width=1.5,
-        )
-        mid_r = 10.5 + pulse * 1.1
-        self.create_oval(
-            c - mid_r, c - mid_r, c + mid_r, c + mid_r,
-            fill=p.accent_glow, outline=self._color, width=1.6,
-        )
-        core_r = 4.6 + pulse * 0.6
-        self.create_oval(
-            c - core_r, c - core_r, c + core_r, c + core_r,
-            fill=self._color, outline="",
-        )
+WELCOME_PROMPTS = (
+    "Plan a workflow to check my system status",
+    "What missions are running?",
+    "In two sentences, who are you and how do you keep actions safe?",
+)
 
 
 def _step_icon(status: str, verification: Optional[str] = None) -> str:
@@ -249,7 +58,7 @@ def _step_icon(status: str, verification: Optional[str] = None) -> str:
 
 
 class AethronDesktopApp:
-    """Main window for AETHRON Desktop v1.1."""
+    """Main window for AETHRON Desktop (Phase 3.4 cinematic redesign)."""
 
     def __init__(
         self,
@@ -262,45 +71,46 @@ class AethronDesktopApp:
 
         self._missions: List[Dict[str, Any]] = []
         self._selected_mission_id: Optional[str] = None
-        self._active_tab = "missions"
+        self._active_view = "chat"
+        self._has_messages = False
         self._destroyed = False
         self._minimized = False
         self._busy_bar_pos = 0.0
         self._last_assistant_reply = ""
         self._themed_buttons: List[tuple[tk.Button, str]] = []
+        self._mission_rows: List[tuple[tk.Frame, str]] = []
 
         self._configure_window()
         self._configure_styles()
-        self._build_layout()
+        self._build_shell()
         self._bind_shortcuts()
-        self._seed_welcome_message()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Unmap>", self._on_unmap)
         self.root.bind("<Map>", self._on_map)
 
-        # Non-blocking startup status checks (NO mic auto-start).
+        # Non-blocking startup checks (NO microphone auto-start).
         self.controller.refresh_provider_status()
         self.controller.refresh_missions()
 
         self._poll_events()
-        self._animate_orb()
+        self._animate_loop()
         self._schedule_mission_poll()
 
     # -- window & styles -------------------------------------------------
 
     def _configure_window(self) -> None:
         self.root.title("AETHRON — Personal AI Companion")
-        self.root.geometry("1220x780")
-        self.root.minsize(880, 580)
+        self.root.geometry("1240x800")
+        self.root.minsize(900, 600)
         self.root.configure(bg=self.palette.bg_root)
 
         self.root.update_idletasks()
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        x = max(0, (sw - 1220) // 2)
-        y = max(0, (sh - 780) // 2)
-        self.root.geometry(f"1220x780+{x}+{y}")
+        x = max(0, (sw - 1240) // 2)
+        y = max(0, (sh - 800) // 2)
+        self.root.geometry(f"1240x800+{x}+{y}")
 
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-l>", lambda _e: self.controller.clear_conversation())
@@ -324,774 +134,770 @@ class AethronDesktopApp:
             pass
         p = self.palette
         style.configure(
-            "Dark.Vertical.TScrollbar",
+            "Sleek.Vertical.TScrollbar",
             background=p.bg_card,
             troughcolor=p.bg_root,
             bordercolor=p.bg_root,
             arrowcolor=p.text_muted,
+            width=8,
             relief="flat",
         )
         style.configure(
-            "Accent.Horizontal.TProgressbar",
+            "Core.Horizontal.TProgressbar",
             background=p.accent,
-            troughcolor=p.bg_root,
-            bordercolor=p.border_subtle,
+            troughcolor=p.bg_elevated,
+            bordercolor=p.bg_elevated,
             lightcolor=p.accent,
             darkcolor=p.accent,
+            thickness=5,
         )
 
-    # -- layout ----------------------------------------------------------
-
-    def _build_layout(self) -> None:
-        p = self.palette
-
-        # Header
-        self.header = tk.Frame(self.root, bg=p.bg_header, height=70, padx=18, pady=10)
-        self.header.pack(fill="x", side="top")
-        self.header.pack_propagate(False)
-
-        self.header_border = tk.Frame(self.root, bg=p.border_subtle, height=1)
-        self.header_border.pack(fill="x", side="top")
-
-        self.orb = _OrbCanvas(self.header, p, size=50)
-        self.orb.pack(side="left", padx=(0, 14))
-
-        ident = self.controller.identity_summary()
-        title_box = tk.Frame(self.header, bg=p.bg_header)
-        title_box.pack(side="left")
-        self.brand_label = tk.Label(
-            title_box,
-            text=ident["name"],
-            font=(FONT_FAMILY, 15, "bold"),
-            fg=p.text_primary,
-            bg=p.bg_header,
-        )
-        self.brand_label.pack(anchor="w")
-        self.role_label = tk.Label(
-            title_box,
-            text=f"{ident['role'].title()}  •  Core Intelligence",
-            font=(FONT_FAMILY, 9),
-            fg=p.text_muted,
-            bg=p.bg_header,
-        )
-        self.role_label.pack(anchor="w")
-
-        # Right-side header pills
-        self.header_right = tk.Frame(self.header, bg=p.bg_header)
-        self.header_right.pack(side="right")
-
-        self.provider_badge = tk.Label(
-            self.header_right,
-            text="○ checking provider…",
-            font=(FONT_FAMILY, 9),
-            fg=p.text_secondary,
-            bg=p.bg_card,
-            padx=11,
-            pady=5,
-            highlightbackground=p.border,
-            highlightthickness=1,
-        )
-        self.provider_badge.pack(side="left", padx=(0, 8))
-
-        self.status_badge = tk.Label(
-            self.header_right,
-            text="● Ready",
-            font=(FONT_FAMILY, 9, "bold"),
-            fg=p.status_ready,
-            bg=p.bg_card,
-            padx=11,
-            pady=5,
-            highlightbackground=p.border,
-            highlightthickness=1,
-        )
-        self.status_badge.pack(side="left")
-
-        # Main body: Sidebar + Chat Workspace
-        self.body = tk.Frame(self.root, bg=p.bg_root)
-        self.body.pack(fill="both", expand=True)
-
-        self.sidebar = tk.Frame(self.body, bg=p.bg_sidebar, width=304)
-        self.sidebar.pack(side="left", fill="y")
-        self.sidebar.pack_propagate(False)
-
-        self.sidebar_border = tk.Frame(self.body, bg=p.border_subtle, width=1)
-        self.sidebar_border.pack(side="left", fill="y")
-
-        self._build_sidebar()
-
-        self.chat_container = tk.Frame(self.body, bg=p.bg_root)
-        self.chat_container.pack(side="left", fill="both", expand=True)
-        self._build_chat_area()
-
-    def _build_sidebar(self) -> None:
-        p = self.palette
-
-        self.tab_bar = tk.Frame(self.sidebar, bg=p.bg_sidebar, padx=12, pady=12)
-        self.tab_bar.pack(fill="x")
-
-        self._tab_buttons: Dict[str, tk.Button] = {}
-        for key, label in (
-            ("missions", "Missions"),
-            ("voice", "Voice"),
-            ("settings", "Settings"),
-        ):
-            btn = tk.Button(
-                self.tab_bar,
-                text=label,
-                font=(FONT_FAMILY, 9, "bold"),
-                bd=0,
-                padx=8,
-                pady=7,
-                cursor="hand2",
-                command=lambda k=key: self._select_tab(k),
-            )
-            btn.pack(side="left", expand=True, fill="x", padx=2)
-            self._tab_buttons[key] = btn
-
-        self._panel_host = tk.Frame(self.sidebar, bg=p.bg_sidebar, padx=12, pady=4)
-        self._panel_host.pack(fill="both", expand=True)
-
-        self._panels: Dict[str, tk.Frame] = {}
-        self._build_missions_panel()
-        self._build_voice_panel()
-        self._build_settings_panel()
-        self._select_tab("missions")
-
-    def _select_tab(self, key: str) -> None:
-        self._active_tab = key
-        p = self.palette
-        for name, frame in self._panels.items():
-            if name == key:
-                frame.pack(fill="both", expand=True)
-            else:
-                frame.pack_forget()
-        for name, btn in self._tab_buttons.items():
-            if name == key:
-                btn.configure(
-                    bg=p.accent_glow,
-                    fg=p.accent,
-                    activebackground=p.accent_glow,
-                    activeforeground=p.accent,
-                    highlightbackground=p.accent_dim,
-                    highlightthickness=1,
-                )
-            else:
-                btn.configure(
-                    bg=p.bg_card,
-                    fg=p.text_secondary,
-                    activebackground=p.bg_hover,
-                    activeforeground=p.text_primary,
-                    highlightbackground=p.border_subtle,
-                    highlightthickness=1,
-                )
-
-    def _button_colors(self, kind: str) -> tuple[str, str, str, str]:
+    def _button_colors(self, kind: str) -> tuple[str, str, str]:
         p = self.palette
         if kind == "accent":
-            return p.accent_dim, p.text_primary, p.accent, p.accent
+            return p.accent_dim, p.text_primary, p.accent
         if kind == "danger":
-            return "#3A1F24", "#FCA5A5", "#522931", "#6B303A"
-        return p.bg_card, p.text_secondary, p.bg_hover, p.border
+            return "#2D1920", "#FCA5A5", "#48222C"
+        if kind == "ghost":
+            return p.bg_root, p.text_secondary, p.bg_card
+        return p.bg_elevated, p.silver, p.bg_hover
 
-    def _make_button(
+    def _make_btn(
         self,
         parent: tk.Misc,
         text: str,
         command,
-        accent: bool = False,
-        danger: bool = False,
+        kind: str = "normal",
+        padx: int = 14,
+        pady: int = 7,
+        font_size: int = 9,
+        bold: bool = False,
     ) -> tk.Button:
-        kind = "accent" if accent else ("danger" if danger else "normal")
-        bg, fg, abg, border = self._button_colors(kind)
+        bg, fg, hbg = self._button_colors(kind)
+        weight = "bold" if bold else "normal"
         btn = tk.Button(
             parent,
             text=text,
-            font=(FONT_FAMILY, 9),
+            font=(FONT_FAMILY, font_size, weight),
             bg=bg,
             fg=fg,
-            activebackground=abg,
+            activebackground=hbg,
             activeforeground=self.palette.text_primary,
             disabledforeground=self.palette.text_muted,
             bd=0,
-            padx=10,
-            pady=6,
+            relief="flat",
+            padx=padx,
+            pady=pady,
             cursor="hand2",
-            highlightbackground=border,
-            highlightthickness=1,
+            highlightthickness=0,
             command=command,
         )
-        btn.bind("<Enter>", lambda _e, b=btn, k=kind: self._on_btn_hover(b, k, True))
-        btn.bind("<Leave>", lambda _e, b=btn, k=kind: self._on_btn_hover(b, k, False))
+        btn.bind("<Enter>", lambda _e, b=btn, k=kind: self._on_hover(b, k, True))
+        btn.bind("<Leave>", lambda _e, b=btn, k=kind: self._on_hover(b, k, False))
         self._themed_buttons.append((btn, kind))
         return btn
 
-    def _on_btn_hover(self, btn: tk.Button, kind: str, entering: bool) -> None:
+    def _on_hover(self, btn: tk.Button, kind: str, entering: bool) -> None:
         if str(btn["state"]) == "disabled":
             return
-        bg, _fg, abg, _border = self._button_colors(kind)
-        btn.configure(bg=abg if entering else bg)
+        bg, fg, hbg = self._button_colors(kind)
+        if kind == "accent" and entering:
+            btn.configure(bg=hbg, fg=self.palette.bg_root)
+        else:
+            btn.configure(bg=hbg if entering else bg, fg=fg)
 
-    # -- missions panel --------------------------------------------------
+    # -- shell: rail + header + views ------------------------------------
 
-    def _build_missions_panel(self) -> None:
+    def _build_shell(self) -> None:
         p = self.palette
-        frame = tk.Frame(self._panel_host, bg=p.bg_sidebar)
-        self._panels["missions"] = frame
 
-        header = tk.Frame(frame, bg=p.bg_sidebar)
-        header.pack(fill="x", pady=(0, 6))
-        tk.Label(
-            header,
-            text="MISSIONS & TASKS",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=p.text_muted,
+        # Slim left navigation rail
+        self.rail = tk.Frame(self.root, bg=p.bg_sidebar, width=78)
+        self.rail.pack(side="left", fill="y")
+        self.rail.pack_propagate(False)
+
+        self.rail_divider = tk.Frame(self.root, bg=p.border_subtle, width=1)
+        self.rail_divider.pack(side="left", fill="y")
+
+        self._nav_buttons: Dict[str, tk.Frame] = {}
+        self._nav_labels: Dict[str, tuple[tk.Label, tk.Label, tk.Frame]] = {}
+
+        tk.Frame(self.rail, bg=p.bg_sidebar, height=18).pack(fill="x")
+        for key, icon, caption in (
+            ("chat", "◈", "Chat"),
+            ("missions", "◎", "Missions"),
+            ("voice", "◉", "Voice"),
+            ("settings", "⚙", "Settings"),
+        ):
+            self._build_nav_item(key, icon, caption)
+
+        # Bottom rail status dot
+        self.rail_status_dot = tk.Label(
+            self.rail,
+            text="●",
+            font=(FONT_FAMILY, 11),
+            fg=p.status_ready,
             bg=p.bg_sidebar,
-        ).pack(side="left")
-        self._make_button(
-            header, "Refresh", self.controller.refresh_missions
-        ).pack(side="right")
-
-        self.mission_listbox = tk.Listbox(
-            frame,
-            height=6,
-            bg=p.bg_card,
-            fg=p.text_primary,
-            selectbackground=p.accent_glow,
-            selectforeground=p.accent,
-            bd=0,
-            highlightbackground=p.border,
-            highlightthickness=1,
-            font=(FONT_FAMILY, 9),
-            activestyle="none",
         )
-        self.mission_listbox.pack(fill="x", pady=(0, 8))
-        self.mission_listbox.bind("<<ListboxSelect>>", self._on_mission_selected)
+        self.rail_status_dot.pack(side="bottom", pady=16)
 
-        self.mission_detail_card = tk.Frame(
-            frame,
-            bg=p.bg_card,
-            padx=10,
-            pady=10,
-            highlightbackground=p.border,
-            highlightthickness=1,
-        )
-        self.mission_detail_card.pack(fill="both", expand=True, pady=(0, 8))
+        # Right side: Header + View Host
+        self.main_area = tk.Frame(self.root, bg=p.bg_root)
+        self.main_area.pack(side="left", fill="both", expand=True)
 
-        self.mission_title_lbl = tk.Label(
-            self.mission_detail_card,
-            text="No mission selected",
-            font=(FONT_FAMILY, 10, "bold"),
-            fg=p.text_primary,
-            bg=p.bg_card,
-            wraplength=250,
-            justify="left",
-            anchor="w",
-        )
-        self.mission_title_lbl.pack(fill="x")
-
-        self.mission_status_lbl = tk.Label(
-            self.mission_detail_card,
-            text="Ask AETHRON to plan a mission or click Refresh.",
-            font=(FONT_FAMILY, 8),
-            fg=p.text_muted,
-            bg=p.bg_card,
-            wraplength=250,
-            justify="left",
-            anchor="w",
-        )
-        self.mission_status_lbl.pack(fill="x", pady=(2, 6))
-
-        self.mission_progress = ttk.Progressbar(
-            self.mission_detail_card,
-            style="Accent.Horizontal.TProgressbar",
-            mode="determinate",
-            maximum=100,
-        )
-        self.mission_progress.pack(fill="x", pady=(0, 6))
-
-        self.mission_steps_text = tk.Text(
-            self.mission_detail_card,
-            bg=p.bg_card,
-            fg=p.text_secondary,
-            font=(FONT_FAMILY, 8),
-            bd=0,
-            wrap="word",
-            height=9,
-            highlightthickness=0,
-            state="disabled",
-        )
-        self.mission_steps_text.pack(fill="both", expand=True)
-
-        row1 = tk.Frame(frame, bg=p.bg_sidebar)
-        row1.pack(fill="x", pady=(0, 4))
-        self.btn_mission_start = self._make_button(
-            row1, "Start / Resume", self._mission_start_or_resume, accent=True
-        )
-        self.btn_mission_start.pack(side="left", expand=True, fill="x", padx=(0, 3))
-        self.btn_mission_pause = self._make_button(
-            row1, "Pause", lambda: self._mission_act("pause")
-        )
-        self.btn_mission_pause.pack(side="left", expand=True, fill="x", padx=(3, 0))
-
-        row2 = tk.Frame(frame, bg=p.bg_sidebar)
-        row2.pack(fill="x", pady=(0, 4))
-        self._make_button(
-            row2, "Approve Step…", self._mission_approve_step
-        ).pack(side="left", expand=True, fill="x", padx=(0, 3))
-        self._make_button(
-            row2, "Cancel", lambda: self._mission_act("cancel"), danger=True
-        ).pack(side="left", expand=True, fill="x", padx=(3, 0))
-
-        row3 = tk.Frame(frame, bg=p.bg_sidebar)
-        row3.pack(fill="x", pady=(0, 6))
-        self._make_button(
-            row3, "Full Report", lambda: self._mission_act("report")
-        ).pack(side="left", expand=True, fill="x", padx=(0, 3))
-        self._make_button(
-            row3, "Recover", lambda: self.controller.run_mission_action("recover")
-        ).pack(side="left", expand=True, fill="x", padx=(3, 0))
-
-    # -- voice panel -----------------------------------------------------
-
-    def _build_voice_panel(self) -> None:
-        p = self.palette
-        frame = tk.Frame(self._panel_host, bg=p.bg_sidebar)
-        self._panels["voice"] = frame
-
-        tk.Label(
-            frame,
-            text="VOICE CONTROLS",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=p.text_muted,
-            bg=p.bg_sidebar,
-        ).pack(anchor="w", pady=(0, 6))
-
-        caps = self.controller.voice_capabilities()
-        info_card = tk.Frame(
-            frame,
-            bg=p.bg_card,
-            padx=10,
-            pady=10,
-            highlightbackground=p.border,
-            highlightthickness=1,
-        )
-        info_card.pack(fill="x", pady=(0, 10))
-
-        self.voice_status_lbl = tk.Label(
-            info_card,
-            text="● Voice ready (push-to-talk only)",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=p.status_ready if (caps["stt_available"] or caps["tts_available"]) else p.status_error,
-            bg=p.bg_card,
-            anchor="w",
-        )
-        self.voice_status_lbl.pack(fill="x", pady=(0, 4))
-
-        tk.Label(
-            info_card,
-            text=f"STT: {caps['stt_note']}",
-            font=(FONT_FAMILY, 8),
-            fg=p.status_approval if caps["stt_available"] else p.status_error,
-            bg=p.bg_card,
-            wraplength=250,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 3))
-        tk.Label(
-            info_card,
-            text=f"TTS: {caps['tts_note']}",
-            font=(FONT_FAMILY, 8),
-            fg=p.status_ready if caps["tts_available"] else p.status_error,
-            bg=p.bg_card,
-            wraplength=250,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x")
-        tk.Label(
-            info_card,
-            text="Mic never activates on launch. Repeat human-speech recognition remains experimental (Phase 2.12).",
-            font=(FONT_FAMILY, 8),
-            fg=p.text_muted,
-            bg=p.bg_card,
-            wraplength=250,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(6, 0))
-
-        self.btn_listen = self._make_button(
-            frame, "Push-to-Talk (Listen)", self.controller.start_listening, accent=True
-        )
-        self.btn_listen.pack(fill="x", pady=(0, 6))
-        if not caps["stt_available"]:
-            self.btn_listen.configure(state="disabled")
-
-        self.btn_stop_listen = self._make_button(
-            frame, "Stop Listening", self.controller.stop_listening
-        )
-        self.btn_stop_listen.pack(fill="x", pady=(0, 10))
-        self.btn_stop_listen.configure(state="disabled")
-
-        self.voice_out_var = tk.BooleanVar(
-            value=self.controller.settings.voice_output_enabled
-        )
-        self.chk_voice_out = tk.Checkbutton(
-            frame,
-            text="Enable spoken responses (TTS)",
-            variable=self.voice_out_var,
-            command=lambda: self.controller.set_voice_output(self.voice_out_var.get()),
-            bg=p.bg_sidebar,
-            fg=p.text_primary,
-            selectcolor=p.bg_card,
-            activebackground=p.bg_sidebar,
-            activeforeground=p.text_primary,
-            font=(FONT_FAMILY, 9),
-        )
-        self.chk_voice_out.pack(anchor="w", pady=(0, 8))
-
-        tk.Label(
-            frame,
-            text="Voice Mode",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=p.text_muted,
-            bg=p.bg_sidebar,
-        ).pack(anchor="w", pady=(0, 4))
-
-        self.voice_mode_var = tk.StringVar(value=self.controller.settings.voice_mode)
-        mode_row = tk.Frame(frame, bg=p.bg_sidebar)
-        mode_row.pack(fill="x", pady=(0, 10))
-        for mode in VALID_VOICE_MODES:
-            tk.Radiobutton(
-                mode_row,
-                text=mode.title(),
-                variable=self.voice_mode_var,
-                value=mode,
-                command=lambda m=mode: self.controller.set_voice_mode(m),
-                bg=p.bg_sidebar,
-                fg=p.text_secondary,
-                selectcolor=p.bg_card,
-                activebackground=p.bg_sidebar,
-                activeforeground=p.text_primary,
-                font=(FONT_FAMILY, 9),
-            ).pack(side="left", padx=(0, 12))
-
-        self.btn_test_tts = self._make_button(
-            frame, "Test Voice Output (TTS)", self.controller.test_voice_output
-        )
-        self.btn_test_tts.pack(fill="x", pady=(0, 6))
-        if not caps["tts_available"]:
-            self.btn_test_tts.configure(state="disabled")
-
-        self.btn_stop_speak = self._make_button(
-            frame, "Stop Speaking", self.controller.stop_speaking
-        )
-        self.btn_stop_speak.pack(fill="x")
-        self.btn_stop_speak.configure(state="disabled")
-
-    # -- settings panel --------------------------------------------------
-
-    def _build_settings_panel(self) -> None:
-        p = self.palette
-        frame = tk.Frame(self._panel_host, bg=p.bg_sidebar)
-        self._panels["settings"] = frame
-
-        tk.Label(
-            frame,
-            text="INTELLIGENCE PROVIDER",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=p.text_muted,
-            bg=p.bg_sidebar,
-        ).pack(anchor="w", pady=(0, 6))
-
-        self.provider_card = tk.Frame(
-            frame,
-            bg=p.bg_card,
-            padx=10,
-            pady=10,
-            highlightbackground=p.border,
-            highlightthickness=1,
-        )
-        self.provider_card.pack(fill="x", pady=(0, 8))
-
-        self.provider_detail_lbl = tk.Label(
-            self.provider_card,
-            text="Checking provider status…",
-            font=(FONT_FAMILY, 9),
-            fg=p.text_secondary,
-            bg=p.bg_card,
-            wraplength=250,
-            justify="left",
-            anchor="w",
-        )
-        self.provider_detail_lbl.pack(fill="x")
-
-        self.provider_var = tk.StringVar(value=self.controller.settings.provider)
-        prov_row = tk.Frame(frame, bg=p.bg_sidebar)
-        prov_row.pack(fill="x", pady=(0, 6))
-        for pname in VALID_PROVIDERS:
-            tk.Radiobutton(
-                prov_row,
-                text=pname.title(),
-                variable=self.provider_var,
-                value=pname,
-                bg=p.bg_sidebar,
-                fg=p.text_secondary,
-                selectcolor=p.bg_card,
-                activebackground=p.bg_sidebar,
-                activeforeground=p.text_primary,
-                font=(FONT_FAMILY, 9),
-            ).pack(side="left", padx=(0, 12))
-
-        pbtn_row = tk.Frame(frame, bg=p.bg_sidebar)
-        pbtn_row.pack(fill="x", pady=(0, 14))
-        self._make_button(
-            pbtn_row,
-            "Switch Provider",
-            lambda: self.controller.switch_provider(self.provider_var.get()),
-            accent=True,
-        ).pack(side="left", expand=True, fill="x", padx=(0, 3))
-        self._make_button(
-            pbtn_row, "Check", self.controller.refresh_provider_status
-        ).pack(side="left", padx=(3, 0))
-
-        tk.Label(
-            frame,
-            text="ACCENT THEME",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=p.text_muted,
-            bg=p.bg_sidebar,
-        ).pack(anchor="w", pady=(0, 6))
-
-        self.theme_var = tk.StringVar(value=self.controller.settings.accent_theme)
-        theme_row = tk.Frame(frame, bg=p.bg_sidebar)
-        theme_row.pack(fill="x", pady=(0, 16))
-        for tname in VALID_THEMES:
-            tk.Radiobutton(
-                theme_row,
-                text=tname.title(),
-                variable=self.theme_var,
-                value=tname,
-                command=lambda t=tname: self._apply_theme(t),
-                bg=p.bg_sidebar,
-                fg=p.text_secondary,
-                selectcolor=p.bg_card,
-                activebackground=p.bg_sidebar,
-                activeforeground=p.text_primary,
-                font=(FONT_FAMILY, 9),
-            ).pack(side="left", padx=(0, 8))
-
-        tk.Label(
-            frame,
-            text="CONVERSATION",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=p.text_muted,
-            bg=p.bg_sidebar,
-        ).pack(anchor="w", pady=(0, 6))
-
-        self._make_button(
-            frame, "Clear Conversation View", self.controller.clear_conversation
-        ).pack(fill="x", pady=(0, 4))
-        self._make_button(
-            frame, "Copy Last Reply", self._copy_last_reply
-        ).pack(fill="x", pady=(0, 8))
-
-        tk.Label(
-            frame,
-            text="Shortcuts: Enter to send · Shift+Enter newline · Ctrl+L clear view · Ctrl+R refresh missions.\nAPI keys are never stored in UI settings.",
-            font=(FONT_FAMILY, 8),
-            fg=p.text_muted,
-            bg=p.bg_sidebar,
-            wraplength=250,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(4, 0))
-
-    # -- chat area -------------------------------------------------------
-
-    def _build_chat_area(self) -> None:
-        p = self.palette
+        self._build_header()
 
         self.activity_canvas = tk.Canvas(
-            self.chat_container,
-            height=3,
-            bg=p.bg_root,
-            highlightthickness=0,
-            bd=0,
+            self.main_area, height=2, bg=p.bg_root, highlightthickness=0, bd=0
         )
-        self.activity_canvas.pack(fill="x", side="top")
+        self.activity_canvas.pack(fill="x")
 
-        feed_frame = tk.Frame(self.chat_container, bg=p.bg_root)
-        feed_frame.pack(fill="both", expand=True, padx=20, pady=(12, 8))
+        self.view_host = tk.Frame(self.main_area, bg=p.bg_root)
+        self.view_host.pack(fill="both", expand=True)
+
+        self._views: Dict[str, tk.Frame] = {}
+        self._build_chat_view()
+        self._build_missions_view()
+        self._build_voice_view()
+        self._build_settings_view()
+        self._select_view("chat")
+
+    def _build_nav_item(self, key: str, icon: str, caption: str) -> None:
+        p = self.palette
+        holder = tk.Frame(self.rail, bg=p.bg_sidebar, height=62, cursor="hand2")
+        holder.pack(fill="x", pady=2)
+        holder.pack_propagate(False)
+
+        indicator = tk.Frame(holder, bg=p.bg_sidebar, width=3)
+        indicator.pack(side="left", fill="y", pady=12)
+
+        inner = tk.Frame(holder, bg=p.bg_sidebar)
+        inner.pack(expand=True, fill="both")
+
+        icon_lbl = tk.Label(
+            inner, text=icon, font=(FONT_FAMILY, 15),
+            fg=p.text_muted, bg=p.bg_sidebar, cursor="hand2",
+        )
+        icon_lbl.pack(pady=(10, 0))
+        cap_lbl = tk.Label(
+            inner, text=caption, font=(FONT_FAMILY, 8),
+            fg=p.text_muted, bg=p.bg_sidebar, cursor="hand2",
+        )
+        cap_lbl.pack()
+
+        for widget in (holder, inner, icon_lbl, cap_lbl):
+            widget.bind("<Button-1>", lambda _e, k=key: self._select_view(k))
+        self._nav_buttons[key] = holder
+        self._nav_labels[key] = (icon_lbl, cap_lbl, indicator)
+
+    def _select_view(self, key: str) -> None:
+        self._active_view = key
+        p = self.palette
+        for name, frame in self._views.items():
+            if name == key:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+        for name, (icon_lbl, cap_lbl, indicator) in self._nav_labels.items():
+            if name == key:
+                icon_lbl.configure(fg=p.accent)
+                cap_lbl.configure(fg=p.text_primary)
+                indicator.configure(bg=p.accent)
+            else:
+                icon_lbl.configure(fg=p.text_muted)
+                cap_lbl.configure(fg=p.text_muted)
+                indicator.configure(bg=p.bg_sidebar)
+
+    def _build_header(self) -> None:
+        p = self.palette
+        self.header = tk.Frame(self.main_area, bg=p.bg_header, height=62, padx=22)
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+
+        self.header_line = tk.Frame(self.main_area, bg=p.border_subtle, height=1)
+        self.header_line.pack(fill="x")
+
+        # Compact persistent energy core indicator
+        self.orb = EnergyCoreCanvas(self.header, p, size=38, bg=p.bg_header)
+        self.orb.pack(side="left", padx=(0, 12), pady=12)
+
+        ident = self.controller.identity_summary()
+        title_box = tk.Frame(self.header, bg=p.bg_header)
+        title_box.pack(side="left", pady=10)
+        self.brand_lbl = tk.Label(
+            title_box, text=ident["name"],
+            font=(FONT_FAMILY, 13, "bold"), fg=p.text_primary, bg=p.bg_header,
+        )
+        self.brand_lbl.pack(anchor="w")
+        self.subtitle_lbl = tk.Label(
+            title_box, text="Personal AI Companion",
+            font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_header,
+        )
+        self.subtitle_lbl.pack(anchor="w")
+
+        # Right side: clean minimal provider + live state text
+        right = tk.Frame(self.header, bg=p.bg_header)
+        right.pack(side="right", pady=10)
+
+        self.provider_badge = tk.Label(
+            right,
+            text="○ checking…",
+            font=(FONT_FAMILY, 9),
+            fg=p.text_secondary,
+            bg=p.bg_header,
+            padx=10,
+        )
+        self.provider_badge.pack(side="left")
+
+        tk.Label(
+            right, text="|", font=(FONT_FAMILY, 9),
+            fg=p.border, bg=p.bg_header,
+        ).pack(side="left", padx=2)
+
+        self.status_badge = tk.Label(
+            right,
+            text="● Ready",
+            font=(FONT_FAMILY, 9, "bold"),
+            fg=p.status_ready,
+            bg=p.bg_header,
+            padx=10,
+        )
+        self.status_badge.pack(side="left")
+
+    # -- Chat View (Welcome + Spacious Transcript + Composer) ------------
+
+    def _build_chat_view(self) -> None:
+        p = self.palette
+        view = tk.Frame(self.view_host, bg=p.bg_root)
+        self._views["chat"] = view
+
+        # Welcome / Empty State (shown until first message is sent)
+        self.welcome_frame = tk.Frame(view, bg=p.bg_root)
+        self.welcome_frame.pack(fill="both", expand=True)
+
+        welcome_inner = tk.Frame(self.welcome_frame, bg=p.bg_root)
+        welcome_inner.place(relx=0.5, rely=0.46, anchor="center")
+
+        self.welcome_core = EnergyCoreCanvas(welcome_inner, p, size=176, bg=p.bg_root)
+        self.welcome_core.pack(pady=(0, 18))
+
+        ident = self.controller.identity_summary()
+        self.welcome_title = tk.Label(
+            welcome_inner,
+            text=ident["name"],
+            font=(FONT_FAMILY, 24, "bold"),
+            fg=p.text_primary,
+            bg=p.bg_root,
+        )
+        self.welcome_title.pack()
+        self.welcome_sub = tk.Label(
+            welcome_inner,
+            text="Personal intelligence online. How can I help?",
+            font=(FONT_FAMILY, 11),
+            fg=p.text_secondary,
+            bg=p.bg_root,
+        )
+        self.welcome_sub.pack(pady=(4, 24))
+
+        chips = tk.Frame(welcome_inner, bg=p.bg_root)
+        chips.pack()
+        for prompt in WELCOME_PROMPTS:
+            chip = self._make_btn(
+                chips,
+                f"  {prompt}  ",
+                lambda txt=prompt: self._send_prompt_chip(txt),
+                kind="normal",
+                padx=14,
+                pady=8,
+                font_size=9,
+            )
+            chip.pack(pady=4, fill="x")
+
+        # Conversation Feed (hidden until first message)
+        self.feed_frame = tk.Frame(view, bg=p.bg_root)
 
         self.chat_text = tk.Text(
-            feed_frame,
+            self.feed_frame,
             bg=p.bg_root,
             fg=p.text_primary,
             font=(FONT_FAMILY, 10),
             wrap="word",
             bd=0,
             highlightthickness=0,
-            padx=10,
-            pady=8,
+            padx=36,
+            pady=18,
             spacing1=3,
+            spacing2=2,
             spacing3=6,
             state="disabled",
             cursor="arrow",
         )
         scroll = ttk.Scrollbar(
-            feed_frame,
+            self.feed_frame,
             orient="vertical",
             command=self.chat_text.yview,
-            style="Dark.Vertical.TScrollbar",
+            style="Sleek.Vertical.TScrollbar",
         )
         self.chat_text.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
+        scroll.pack(side="right", fill="y", padx=(0, 6))
         self.chat_text.pack(side="left", fill="both", expand=True)
-
         self._configure_chat_tags()
 
-        # Input dock
-        self.dock = tk.Frame(
-            self.chat_container,
-            bg=p.bg_header,
-            padx=20,
-            pady=12,
-            highlightbackground=p.border_subtle,
-            highlightthickness=1,
-        )
-        self.dock.pack(fill="x", side="bottom")
+        # Modern Command Composer (always anchored at bottom)
+        composer_outer = tk.Frame(view, bg=p.bg_root, padx=28, pady=16)
+        composer_outer.pack(fill="x", side="bottom")
 
         self.hint_label = tk.Label(
-            self.dock,
+            composer_outer,
             text="",
-            font=(FONT_FAMILY, 8, "italic"),
+            font=(FONT_FAMILY, 8),
             fg=p.text_muted,
-            bg=p.bg_header,
+            bg=p.bg_root,
             anchor="w",
         )
-        self.hint_label.pack(fill="x", pady=(0, 4))
+        self.hint_label.pack(fill="x", pady=(0, 5))
 
-        input_row = tk.Frame(self.dock, bg=p.bg_header)
-        input_row.pack(fill="x")
+        self.composer_bar = tk.Frame(
+            composer_outer,
+            bg=p.bg_card,
+            padx=14,
+            pady=10,
+            highlightbackground=p.border,
+            highlightthickness=1,
+        )
+        self.composer_bar.pack(fill="x")
 
         self.input_box = tk.Text(
-            input_row,
+            self.composer_bar,
             height=2,
-            bg=p.bg_input,
+            bg=p.bg_card,
             fg=p.text_primary,
             insertbackground=p.accent,
             font=(FONT_FAMILY, 10),
             wrap="word",
             bd=0,
-            padx=12,
-            pady=9,
-            highlightbackground=p.border,
-            highlightthickness=1,
+            padx=4,
+            pady=4,
+            highlightthickness=0,
         )
         self.input_box.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.input_box.bind("<Return>", self._on_enter_key)
-        self.input_box.bind("<Shift-Return>", lambda e: None)
+        self.input_box.bind("<Shift-Return>", lambda _e: None)
         self.input_box.bind("<Control-Return>", lambda _e: self._on_send() or "break")
+        self.input_box.bind("<FocusIn>", lambda _e: self.composer_bar.configure(highlightbackground=self.palette.accent))
+        self.input_box.bind("<FocusOut>", lambda _e: self.composer_bar.configure(highlightbackground=self.palette.border))
 
-        self.send_btn = tk.Button(
-            input_row,
-            text="Send",
-            font=(FONT_FAMILY, 10, "bold"),
-            bg=p.accent_dim,
-            fg=p.text_primary,
-            activebackground=p.accent,
-            activeforeground=p.bg_root,
-            bd=0,
-            padx=22,
-            pady=12,
-            cursor="hand2",
-            highlightbackground=p.accent,
-            highlightthickness=1,
-            command=self._on_send,
+        ctrl_box = tk.Frame(self.composer_bar, bg=p.bg_card)
+        ctrl_box.pack(side="right", anchor="s")
+
+        self.composer_mic_btn = self._make_btn(
+            ctrl_box, "🎤", self._toggle_listen_from_composer,
+            kind="normal", padx=10, pady=7, font_size=10,
         )
-        self.send_btn.pack(side="right")
+        self.composer_mic_btn.pack(side="left", padx=(0, 6))
+        if not self.controller.voice_capabilities()["stt_available"]:
+            self.composer_mic_btn.configure(state="disabled")
+
+        self.send_btn = self._make_btn(
+            ctrl_box, "Send  ↑", self._on_send,
+            kind="accent", padx=16, pady=7, font_size=9, bold=True,
+        )
+        self.send_btn.pack(side="left")
 
         self.input_box.focus_set()
+
+    def _show_conversation_feed(self) -> None:
+        if not self._has_messages:
+            self._has_messages = True
+            self.welcome_frame.pack_forget()
+            self.feed_frame.pack(fill="both", expand=True, before=self.composer_bar.master)
+
+    def _send_prompt_chip(self, text: str) -> None:
+        self.controller.send_message(text)
+
+    def _toggle_listen_from_composer(self) -> None:
+        if self.controller.is_listening:
+            self.controller.stop_listening()
+        else:
+            self.controller.start_listening()
 
     def _configure_chat_tags(self) -> None:
         p = self.palette
         self.chat_text.tag_configure(
             "user_header",
-            font=(FONT_FAMILY, 9, "bold"),
-            foreground=p.accent,
-            spacing1=12,
-            lmargin1=10,
-            lmargin2=10,
+            font=(FONT_FAMILY, 8, "bold"),
+            foreground=p.accent_secondary,
+            spacing1=14,
+            lmargin1=24,
+            lmargin2=24,
         )
         self.chat_text.tag_configure(
             "user_body",
             font=(FONT_FAMILY, 10),
             foreground=p.text_primary,
             background=p.bg_user_msg,
-            lmargin1=14,
-            lmargin2=14,
-            rmargin=14,
-            spacing1=5,
+            lmargin1=24,
+            lmargin2=24,
+            rmargin=24,
+            spacing1=6,
             spacing3=8,
         )
         self.chat_text.tag_configure(
             "assistant_header",
-            font=(FONT_FAMILY, 9, "bold"),
-            foreground=p.status_ready,
-            spacing1=12,
-            lmargin1=10,
-            lmargin2=10,
+            font=(FONT_FAMILY, 8, "bold"),
+            foreground=p.accent,
+            spacing1=14,
+            lmargin1=14,
+            lmargin2=14,
         )
         self.chat_text.tag_configure(
             "assistant_body",
             font=(FONT_FAMILY, 10),
             foreground=p.text_primary,
-            background=p.bg_assistant_msg,
             lmargin1=14,
             lmargin2=14,
-            rmargin=14,
-            spacing1=5,
+            rmargin=24,
+            spacing1=4,
             spacing3=8,
         )
         self.chat_text.tag_configure(
             "error_body",
             font=(FONT_FAMILY, 10),
             foreground=p.status_error,
-            background="#22151B",
             lmargin1=14,
             lmargin2=14,
-            rmargin=14,
-            spacing1=5,
+            rmargin=24,
+            spacing1=4,
             spacing3=8,
         )
         self.chat_text.tag_configure(
             "system_note",
-            font=(FONT_FAMILY, 9, "italic"),
+            font=(FONT_FAMILY, 8, "italic"),
             foreground=p.text_muted,
             lmargin1=14,
             lmargin2=14,
-            spacing1=6,
+            spacing1=8,
             spacing3=4,
         )
         self.chat_text.tag_configure(
             "system_error",
-            font=(FONT_FAMILY, 9, "italic"),
+            font=(FONT_FAMILY, 8, "italic"),
             foreground=p.status_error,
             lmargin1=14,
             lmargin2=14,
-            spacing1=6,
+            spacing1=8,
             spacing3=4,
         )
 
-    def _seed_welcome_message(self) -> None:
-        ident = self.controller.identity_summary()
-        self._append_message(
-            "assistant",
-            (
-                f"{ident['name']} online. I'm your {ident['role']}.\n"
-                "Ask a question, plan a mission, or explore Voice and Settings in the sidebar."
-            ),
-            timestamp="",
+    # -- Missions Control Center View ------------------------------------
+
+    def _build_missions_view(self) -> None:
+        p = self.palette
+        view = tk.Frame(self.view_host, bg=p.bg_root, padx=24, pady=18)
+        self._views["missions"] = view
+
+        top = tk.Frame(view, bg=p.bg_root)
+        top.pack(fill="x", pady=(0, 14))
+        tk.Label(
+            top, text="Mission Control",
+            font=(FONT_FAMILY, 16, "bold"), fg=p.text_primary, bg=p.bg_root,
+        ).pack(side="left")
+        self._make_btn(
+            top, "Refresh", self.controller.refresh_missions, kind="normal", padx=12, pady=5
+        ).pack(side="right")
+        self._make_btn(
+            top, "Recover Interrupted",
+            lambda: self.controller.run_mission_action("recover"),
+            kind="normal", padx=12, pady=5,
+        ).pack(side="right", padx=(0, 8))
+
+        cols = tk.Frame(view, bg=p.bg_root)
+        cols.pack(fill="both", expand=True)
+
+        # Left list column
+        left_col = tk.Frame(cols, bg=p.bg_sidebar, width=280, padx=12, pady=12)
+        left_col.pack(side="left", fill="y", padx=(0, 16))
+        left_col.pack_propagate(False)
+
+        tk.Label(
+            left_col, text="MISSIONS",
+            font=(FONT_FAMILY, 8, "bold"), fg=p.text_muted, bg=p.bg_sidebar,
+        ).pack(anchor="w", pady=(0, 8))
+
+        self.mission_list_host = tk.Frame(left_col, bg=p.bg_sidebar)
+        self.mission_list_host.pack(fill="both", expand=True)
+
+        # Right detail + vertical timeline column
+        detail = tk.Frame(cols, bg=p.bg_card, padx=22, pady=18)
+        detail.pack(side="left", fill="both", expand=True)
+
+        self.mission_title_lbl = tk.Label(
+            detail, text="No mission selected",
+            font=(FONT_FAMILY, 14, "bold"), fg=p.text_primary, bg=p.bg_card,
+            anchor="w", wraplength=560, justify="left",
         )
+        self.mission_title_lbl.pack(fill="x")
+
+        self.mission_status_lbl = tk.Label(
+            detail, text="Ask AETHRON to plan a mission in Chat, or click Refresh.",
+            font=(FONT_FAMILY, 9), fg=p.text_muted, bg=p.bg_card,
+            anchor="w", wraplength=560, justify="left",
+        )
+        self.mission_status_lbl.pack(fill="x", pady=(4, 10))
+
+        self.mission_progress = ttk.Progressbar(
+            detail, style="Core.Horizontal.TProgressbar",
+            mode="determinate", maximum=100,
+        )
+        self.mission_progress.pack(fill="x", pady=(0, 14))
+
+        # Action toolbar
+        bar = tk.Frame(detail, bg=p.bg_card)
+        bar.pack(fill="x", pady=(0, 14))
+        self.btn_mission_start = self._make_btn(
+            bar, "Start", self._mission_start_or_resume, kind="accent", bold=True
+        )
+        self.btn_mission_start.pack(side="left", padx=(0, 6))
+        self.btn_mission_pause = self._make_btn(
+            bar, "Pause", lambda: self._mission_act("pause")
+        )
+        self.btn_mission_pause.pack(side="left", padx=(0, 6))
+        self._make_btn(
+            bar, "Approve Step…", self._mission_approve_step
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(
+            bar, "Full Report", lambda: self._mission_act("report")
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(
+            bar, "Cancel", lambda: self._mission_act("cancel"), kind="danger"
+        ).pack(side="right")
+
+        # Scrollable vertical step timeline
+        timeline_wrap = tk.Frame(detail, bg=p.bg_card)
+        timeline_wrap.pack(fill="both", expand=True)
+
+        self.timeline_canvas = tk.Canvas(
+            timeline_wrap, bg=p.bg_card, highlightthickness=0, bd=0
+        )
+        t_scroll = ttk.Scrollbar(
+            timeline_wrap, orient="vertical",
+            command=self.timeline_canvas.yview,
+            style="Sleek.Vertical.TScrollbar",
+        )
+        self.timeline_canvas.configure(yscrollcommand=t_scroll.set)
+        t_scroll.pack(side="right", fill="y")
+        self.timeline_canvas.pack(side="left", fill="both", expand=True)
+
+        self.timeline_inner = tk.Frame(self.timeline_canvas, bg=p.bg_card)
+        self._timeline_win = self.timeline_canvas.create_window(
+            (0, 0), window=self.timeline_inner, anchor="nw"
+        )
+        self.timeline_inner.bind(
+            "<Configure>",
+            lambda _e: self.timeline_canvas.configure(scrollregion=self.timeline_canvas.bbox("all")),
+        )
+        self.timeline_canvas.bind(
+            "<Configure>",
+            lambda e: self.timeline_canvas.itemconfigure(self._timeline_win, width=e.width),
+        )
+
+    # -- Voice Studio View -----------------------------------------------
+
+    def _build_voice_view(self) -> None:
+        p = self.palette
+        view = tk.Frame(self.view_host, bg=p.bg_root)
+        self._views["voice"] = view
+
+        center = tk.Frame(view, bg=p.bg_root)
+        center.place(relx=0.5, rely=0.49, anchor="center")
+
+        tk.Label(
+            center, text="Voice Studio",
+            font=(FONT_FAMILY, 18, "bold"), fg=p.text_primary, bg=p.bg_root,
+        ).pack(pady=(0, 6))
+
+        caps = self.controller.voice_capabilities()
+        self.voice_status_lbl = tk.Label(
+            center,
+            text="● Voice ready — push-to-talk only (mic idle)",
+            font=(FONT_FAMILY, 9, "bold"),
+            fg=p.status_ready if (caps["stt_available"] or caps["tts_available"]) else p.status_error,
+            bg=p.bg_root,
+        )
+        self.voice_status_lbl.pack(pady=(0, 14))
+
+        self.voice_core = EnergyCoreCanvas(center, p, size=168, bg=p.bg_root)
+        self.voice_core.pack(pady=(0, 8))
+
+        self.soundwave = SoundwaveCanvas(center, p, width=300, height=34)
+        self.soundwave.pack(pady=(0, 18))
+
+        primary_row = tk.Frame(center, bg=p.bg_root)
+        primary_row.pack(pady=(0, 14))
+        self.btn_listen = self._make_btn(
+            primary_row, "  🎤  Push-to-Talk  ", self.controller.start_listening,
+            kind="accent", padx=24, pady=11, font_size=10, bold=True,
+        )
+        self.btn_listen.pack(side="left", padx=6)
+        if not caps["stt_available"]:
+            self.btn_listen.configure(state="disabled")
+
+        self.btn_stop_listen = self._make_btn(
+            primary_row, "Stop Listening", self.controller.stop_listening,
+            padx=16, pady=11, font_size=9,
+        )
+        self.btn_stop_listen.pack(side="left", padx=6)
+        self.btn_stop_listen.configure(state="disabled")
+
+        # Secondary controls card
+        card = tk.Frame(center, bg=p.bg_card, padx=22, pady=16)
+        card.pack(fill="x", pady=(6, 0))
+
+        self.voice_out_var = tk.BooleanVar(
+            value=self.controller.settings.voice_output_enabled
+        )
+        tk.Checkbutton(
+            card, text="Enable spoken responses (TTS)",
+            variable=self.voice_out_var,
+            command=lambda: self.controller.set_voice_output(self.voice_out_var.get()),
+            bg=p.bg_card, fg=p.text_primary, selectcolor=p.bg_elevated,
+            activebackground=p.bg_card, activeforeground=p.text_primary,
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w", pady=(0, 10))
+
+        mode_row = tk.Frame(card, bg=p.bg_card)
+        mode_row.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            mode_row, text="Voice Mode:",
+            font=(FONT_FAMILY, 9, "bold"), fg=p.text_secondary, bg=p.bg_card,
+        ).pack(side="left", padx=(0, 10))
+        self.voice_mode_var = tk.StringVar(value=self.controller.settings.voice_mode)
+        for mode in VALID_VOICE_MODES:
+            tk.Radiobutton(
+                mode_row, text=mode.title(), variable=self.voice_mode_var, value=mode,
+                command=lambda m=mode: self.controller.set_voice_mode(m),
+                bg=p.bg_card, fg=p.silver, selectcolor=p.bg_elevated,
+                activebackground=p.bg_card, activeforeground=p.text_primary,
+                font=(FONT_FAMILY, 9),
+            ).pack(side="left", padx=(0, 12))
+
+        tts_row = tk.Frame(card, bg=p.bg_card)
+        tts_row.pack(fill="x", pady=(0, 10))
+        self.btn_test_tts = self._make_btn(
+            tts_row, "Test Voice Output", self.controller.test_voice_output,
+            padx=14, pady=6,
+        )
+        self.btn_test_tts.pack(side="left", padx=(0, 8))
+        if not caps["tts_available"]:
+            self.btn_test_tts.configure(state="disabled")
+
+        self.btn_stop_speak = self._make_btn(
+            tts_row, "Stop Speaking", self.controller.stop_speaking,
+            padx=14, pady=6,
+        )
+        self.btn_stop_speak.pack(side="left")
+        self.btn_stop_speak.configure(state="disabled")
+
+        tk.Label(
+            card,
+            text=f"STT: {caps['stt_note']}\nTTS: {caps['tts_note']}\nMic never activates automatically on launch.",
+            font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_card,
+            justify="left", anchor="w", wraplength=390,
+        ).pack(fill="x")
+
+    # -- Settings View ---------------------------------------------------
+
+    def _build_settings_view(self) -> None:
+        p = self.palette
+        view = tk.Frame(self.view_host, bg=p.bg_root, padx=28, pady=20)
+        self._views["settings"] = view
+
+        col = tk.Frame(view, bg=p.bg_root)
+        col.pack(anchor="n", fill="x", padx=60)
+
+        tk.Label(
+            col, text="Settings",
+            font=(FONT_FAMILY, 16, "bold"), fg=p.text_primary, bg=p.bg_root,
+        ).pack(anchor="w", pady=(0, 14))
+
+        # Provider card
+        pc = tk.Frame(col, bg=p.bg_card, padx=20, pady=16)
+        pc.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            pc, text="INTELLIGENCE PROVIDER",
+            font=(FONT_FAMILY, 8, "bold"), fg=p.text_muted, bg=p.bg_card,
+        ).pack(anchor="w", pady=(0, 6))
+        self.provider_detail_lbl = tk.Label(
+            pc, text="Checking provider status…",
+            font=(FONT_FAMILY, 9), fg=p.text_secondary, bg=p.bg_card,
+            justify="left", anchor="w",
+        )
+        self.provider_detail_lbl.pack(fill="x", pady=(0, 10))
+
+        self.provider_var = tk.StringVar(value=self.controller.settings.provider)
+        pr = tk.Frame(pc, bg=p.bg_card)
+        pr.pack(fill="x")
+        for pname in VALID_PROVIDERS:
+            tk.Radiobutton(
+                pr, text=pname.title(), variable=self.provider_var, value=pname,
+                bg=p.bg_card, fg=p.silver, selectcolor=p.bg_elevated,
+                activebackground=p.bg_card, activeforeground=p.text_primary,
+                font=(FONT_FAMILY, 9),
+            ).pack(side="left", padx=(0, 16))
+        self._make_btn(
+            pr, "Switch Provider",
+            lambda: self.controller.switch_provider(self.provider_var.get()),
+            kind="accent", bold=True, padx=14, pady=6,
+        ).pack(side="right")
+        self._make_btn(
+            pr, "Check Status", self.controller.refresh_provider_status,
+            padx=12, pady=6,
+        ).pack(side="right", padx=(0, 8))
+
+        tk.Label(
+            pc, text="API keys are read from environment variables and are never shown or stored here.",
+            font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_card,
+        ).pack(anchor="w", pady=(10, 0))
+
+        # Appearance card
+        ac = tk.Frame(col, bg=p.bg_card, padx=20, pady=16)
+        ac.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            ac, text="APPEARANCE",
+            font=(FONT_FAMILY, 8, "bold"), fg=p.text_muted, bg=p.bg_card,
+        ).pack(anchor="w", pady=(0, 8))
+        self.theme_var = tk.StringVar(value=self.controller.settings.accent_theme)
+        tr = tk.Frame(ac, bg=p.bg_card)
+        tr.pack(fill="x")
+        for tname in VALID_THEMES:
+            tk.Radiobutton(
+                tr, text=tname.title(), variable=self.theme_var, value=tname,
+                command=lambda t=tname: self._apply_theme(t),
+                bg=p.bg_card, fg=p.silver, selectcolor=p.bg_elevated,
+                activebackground=p.bg_card, activeforeground=p.text_primary,
+                font=(FONT_FAMILY, 9),
+            ).pack(side="left", padx=(0, 18))
+
+        # Conversation & shortcuts card
+        cc = tk.Frame(col, bg=p.bg_card, padx=20, pady=16)
+        cc.pack(fill="x")
+        tk.Label(
+            cc, text="CONVERSATION & SHORTCUTS",
+            font=(FONT_FAMILY, 8, "bold"), fg=p.text_muted, bg=p.bg_card,
+        ).pack(anchor="w", pady=(0, 8))
+        cr = tk.Frame(cc, bg=p.bg_card)
+        cr.pack(fill="x", pady=(0, 10))
+        self._make_btn(
+            cr, "Clear Conversation View", self.controller.clear_conversation, padx=14, pady=6
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            cr, "Copy Last Reply", self._copy_last_reply, padx=14, pady=6
+        ).pack(side="left")
+        tk.Label(
+            cc,
+            text="Enter: Send   ·   Shift+Enter: Newline   ·   Ctrl+L: Clear view   ·   Ctrl+R: Refresh missions\nClearing conversation does not delete saved long-term memories.",
+            font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_card, justify="left", anchor="w",
+        ).pack(anchor="w")
 
     # -- message rendering -----------------------------------------------
 
@@ -1105,9 +911,10 @@ class AethronDesktopApp:
     def _append_message(
         self, role: str, text: str, timestamp: str = "", is_error: bool = False
     ) -> None:
+        self._show_conversation_feed()
         stick = role == "user" or self._is_near_bottom()
         self.chat_text.configure(state="normal")
-        ts = f"  ·  {timestamp}" if timestamp else ""
+        ts = f"   {timestamp}" if timestamp else ""
         if role == "user":
             self.chat_text.insert("end", f"YOU{ts}\n", "user_header")
             self.chat_text.insert("end", f"{text}\n\n", "user_body")
@@ -1115,13 +922,14 @@ class AethronDesktopApp:
             if not is_error and text:
                 self._last_assistant_reply = text
             tag = "error_body" if is_error else "assistant_body"
-            self.chat_text.insert("end", f"AETHRON{ts}\n", "assistant_header")
+            self.chat_text.insert("end", f"◈ AETHRON{ts}\n", "assistant_header")
             self.chat_text.insert("end", f"{text}\n\n", tag)
         if stick:
             self.chat_text.see("end")
         self.chat_text.configure(state="disabled")
 
     def _append_system(self, text: str, level: str = "info", timestamp: str = "") -> None:
+        self._show_conversation_feed()
         stick = self._is_near_bottom()
         self.chat_text.configure(state="normal")
         prefix = f"[{timestamp}] " if timestamp else ""
@@ -1136,6 +944,9 @@ class AethronDesktopApp:
         self.chat_text.configure(state="normal")
         self.chat_text.delete("1.0", "end")
         self.chat_text.configure(state="disabled")
+        self._has_messages = False
+        self.feed_frame.pack_forget()
+        self.welcome_frame.pack(fill="both", expand=True, before=self.composer_bar.master)
 
     def _copy_last_reply(self) -> None:
         if not self._last_assistant_reply:
@@ -1151,7 +962,7 @@ class AethronDesktopApp:
     # -- user actions ----------------------------------------------------
 
     def _on_enter_key(self, event):
-        if event.state & 0x0001:  # Shift held -> newline
+        if event.state & 0x0001:
             return None
         self._on_send()
         return "break"
@@ -1163,25 +974,22 @@ class AethronDesktopApp:
         self.input_box.delete("1.0", "end")
         self.controller.send_message(text)
 
-    def _on_mission_selected(self, _event=None) -> None:
-        sel = self.mission_listbox.curselection()
-        if not sel:
-            return
-        idx = sel[0]
-        if 0 <= idx < len(self._missions):
-            mission = self._missions[idx]
-            self._selected_mission_id = mission["id"]
+    def _select_mission(self, mission_id: str) -> None:
+        self._selected_mission_id = mission_id
+        self._render_mission_list_rows()
+        mission = next((m for m in self._missions if m["id"] == mission_id), None)
+        if mission:
             self._render_mission_detail(mission)
 
     def _mission_act(self, action: str) -> None:
         if not self._selected_mission_id:
-            self._append_system("Select a mission from the list first.", "info")
+            self._append_system("Select a mission first.", "info")
             return
         self.controller.run_mission_action(action, mission_id=self._selected_mission_id)
 
     def _mission_start_or_resume(self) -> None:
         if not self._selected_mission_id:
-            self._append_system("Select a mission from the list first.", "info")
+            self._append_system("Select a mission first.", "info")
             return
         selected = next(
             (m for m in self._missions if m["id"] == self._selected_mission_id),
@@ -1192,7 +1000,7 @@ class AethronDesktopApp:
 
     def _mission_approve_step(self) -> None:
         if not self._selected_mission_id:
-            self._append_system("Select a mission from the list first.", "info")
+            self._append_system("Select a mission first.", "info")
             return
         pos = simpledialog.askinteger(
             "Approve Mission Step",
@@ -1214,61 +1022,87 @@ class AethronDesktopApp:
         self.palette = get_theme(theme_name)
         p = self.palette
         self._configure_styles()
-        self.orb.set_palette(p)
+        self.orb.set_palette(p, bg=p.bg_header)
+        self.welcome_core.set_palette(p, bg=p.bg_root)
+        self.voice_core.set_palette(p, bg=p.bg_root)
+        self.soundwave.set_palette(p, bg=p.bg_root)
         self._configure_chat_tags()
-        self._select_tab(self._active_tab)
-        self.send_btn.configure(
-            bg=p.accent_dim,
-            activebackground=p.accent,
-            highlightbackground=p.accent,
-        )
+        self._select_view(self._active_view)
+        self.composer_bar.configure(highlightbackground=p.border)
         self.input_box.configure(insertbackground=p.accent)
-        self.mission_listbox.configure(
-            selectbackground=p.accent_glow,
-            selectforeground=p.accent,
-        )
-        self.dock.configure(highlightbackground=p.border_subtle)
-        self.header_border.configure(bg=p.border_subtle)
-        self.sidebar_border.configure(bg=p.border_subtle)
         for btn, kind in self._themed_buttons:
-            bg, fg, abg, border = self._button_colors(kind)
-            btn.configure(
-                bg=bg,
-                fg=fg,
-                activebackground=abg,
-                highlightbackground=border,
-            )
+            bg, fg, hbg = self._button_colors(kind)
+            btn.configure(bg=bg, fg=fg, activebackground=hbg)
+        self._render_mission_list_rows()
 
-    # -- rendering updates from controller -------------------------------
+    # -- mission rendering -----------------------------------------------
 
     def _render_missions(self, missions: List[Dict[str, Any]]) -> None:
         self._missions = missions
-        self.mission_listbox.delete(0, "end")
-        selected_idx: Optional[int] = None
-        for idx, m in enumerate(missions):
-            label = f"[{m['status']}] {m['title']}"
-            self.mission_listbox.insert("end", label)
-            if m["id"] == self._selected_mission_id:
-                selected_idx = idx
         if not missions:
             self._selected_mission_id = None
+            self._render_mission_list_rows()
             self.mission_title_lbl.configure(text="No saved missions")
             self.mission_status_lbl.configure(
-                text="Ask AETHRON to plan a mission to get started.",
+                text="Ask AETHRON to plan a mission in Chat to get started.",
                 fg=self.palette.text_muted,
             )
             self.mission_progress["value"] = 0
-            self.btn_mission_start.configure(text="Start / Resume")
+            self.btn_mission_start.configure(text="Start", state="disabled")
             self.btn_mission_pause.configure(state="disabled")
-            self.mission_steps_text.configure(state="normal")
-            self.mission_steps_text.delete("1.0", "end")
-            self.mission_steps_text.configure(state="disabled")
+            for w in self.timeline_inner.winfo_children():
+                w.destroy()
             return
-        if selected_idx is None:
-            selected_idx = 0
+        if not any(m["id"] == self._selected_mission_id for m in missions):
             self._selected_mission_id = missions[0]["id"]
-        self.mission_listbox.selection_set(selected_idx)
-        self._render_mission_detail(missions[selected_idx])
+        self._render_mission_list_rows()
+        selected = next((m for m in missions if m["id"] == self._selected_mission_id), missions[0])
+        self._render_mission_detail(selected)
+
+    def _render_mission_list_rows(self) -> None:
+        p = self.palette
+        for w in self.mission_list_host.winfo_children():
+            w.destroy()
+        self._mission_rows.clear()
+        if not self._missions:
+            tk.Label(
+                self.mission_list_host,
+                text="No missions yet.",
+                font=(FONT_FAMILY, 9), fg=p.text_muted, bg=p.bg_sidebar,
+            ).pack(anchor="w", pady=8)
+            return
+        for m in self._missions:
+            selected = m["id"] == self._selected_mission_id
+            row_bg = p.bg_elevated if selected else p.bg_sidebar
+            row = tk.Frame(self.mission_list_host, bg=row_bg, padx=10, pady=9, cursor="hand2")
+            row.pack(fill="x", pady=2)
+            dot_col = {
+                "completed": p.status_ready,
+                "running": p.status_mission,
+                "waiting_for_approval": p.status_approval,
+                "awaiting_clarification": p.status_approval,
+                "partial_success": p.status_mission,
+                "blocked": p.status_error,
+                "failed": p.status_error,
+            }.get(m["status"], p.text_muted)
+            dot = tk.Label(row, text="●", font=(FONT_FAMILY, 8), fg=dot_col, bg=row_bg, cursor="hand2")
+            dot.pack(side="left", padx=(0, 8))
+            title = tk.Label(
+                row, text=m["title"],
+                font=(FONT_FAMILY, 9, "bold" if selected else "normal"),
+                fg=p.text_primary if selected else p.text_secondary,
+                bg=row_bg, anchor="w", cursor="hand2",
+            )
+            title.pack(side="left", fill="x", expand=True)
+            frac = tk.Label(
+                row, text=f"{m.get('completed', 0)}/{m.get('total_steps', 0)}",
+                font=(FONT_FAMILY, 8), fg=p.text_muted, bg=row_bg, cursor="hand2",
+            )
+            frac.pack(side="right", padx=(6, 0))
+            mid = m["id"]
+            for widget in (row, dot, title, frac):
+                widget.bind("<Button-1>", lambda _e, m_id=mid: self._select_mission(m_id))
+            self._mission_rows.append((row, mid))
 
     def _render_mission_detail(self, mission: Dict[str, Any]) -> None:
         p = self.palette
@@ -1278,10 +1112,9 @@ class AethronDesktopApp:
         self.mission_title_lbl.configure(text=mission["title"])
 
         status = mission["status"]
-        status_text = status
+        status_text = status.replace("_", " ").title()
         if mission.get("outcome") and mission["outcome"] != status:
-            status_text += f" ({mission['outcome']})"
-
+            status_text += f"  ({mission['outcome'].replace('_', ' ')})"
         status_col = {
             "completed": p.status_ready,
             "running": p.status_mission,
@@ -1294,73 +1127,142 @@ class AethronDesktopApp:
             "cancelled": p.text_muted,
         }.get(status, p.text_muted)
 
+        goal_part = f"  ·  Goal: {mission['goal_text']}" if mission.get("goal_text") else ""
         self.mission_status_lbl.configure(
-            text=f"Status: {status_text}  •  {done}/{mission.get('total_steps', 0)} completed",
+            text=f"● {status_text}  ·  {done}/{mission.get('total_steps', 0)} steps complete{goal_part}",
             fg=status_col,
         )
         self.mission_progress["value"] = pct
 
+        can_start = status in ("queued", "planned", "paused", "waiting_for_approval", "blocked")
         self.btn_mission_start.configure(
-            text="Resume" if status == "paused" else "Start"
+            text="Resume" if status == "paused" else "Start",
+            state="normal" if can_start else "disabled",
         )
         self.btn_mission_pause.configure(
             state="normal" if status in ("running", "waiting_for_approval", "planned", "queued") else "disabled"
         )
 
-        lines: List[str] = []
-        if mission.get("goal_text"):
-            lines.append(f"Goal: {mission['goal_text']}\n")
-        for s in mission.get("steps", []):
-            icon = _step_icon(s["status"], s.get("verification_outcome"))
-            v = f" [{s['verification_outcome']}]" if s.get("verification_outcome") else ""
-            lines.append(f"{icon} {s['position']}. {s['title']} — {s['status']}{v}")
-            if s.get("blocked_reason"):
-                lines.append(f"    ⚠ {s['blocked_reason']}")
-            elif s.get("error"):
-                lines.append(f"    ✕ {s['error']}")
-        if mission.get("error"):
-            lines.append(f"\nNote: {mission['error']}")
+        # Render vertical step timeline
+        for w in self.timeline_inner.winfo_children():
+            w.destroy()
+        steps = mission.get("steps", [])
+        if not steps:
+            tk.Label(
+                self.timeline_inner, text="No steps in this mission.",
+                font=(FONT_FAMILY, 9), fg=p.text_muted, bg=p.bg_card,
+            ).pack(anchor="w", pady=8)
+            return
 
-        self.mission_steps_text.configure(state="normal")
-        self.mission_steps_text.delete("1.0", "end")
-        self.mission_steps_text.insert("1.0", "\n".join(lines) if lines else "No steps.")
-        self.mission_steps_text.configure(state="disabled")
+        for idx, s in enumerate(steps):
+            is_last = idx == len(steps) - 1
+            st = s["status"]
+            ver = s.get("verification_outcome")
+            node_col = {
+                "completed": p.status_ready if ver == "verified" else p.silver,
+                "failed": p.status_error,
+                "blocked": p.status_approval,
+                "running": p.accent,
+                "skipped": p.text_muted,
+            }.get(st, p.text_muted)
+
+            row = tk.Frame(self.timeline_inner, bg=p.bg_card)
+            row.pack(fill="x", anchor="w")
+
+            # Spine column
+            spine = tk.Frame(row, bg=p.bg_card, width=28)
+            spine.pack(side="left", fill="y", padx=(0, 10))
+            spine.pack_propagate(False)
+
+            icon = _step_icon(st, ver)
+            tk.Label(
+                spine, text=icon, font=(FONT_FAMILY, 10, "bold"),
+                fg=node_col, bg=p.bg_card,
+            ).pack(pady=(2, 0))
+            if not is_last:
+                tk.Frame(spine, bg=p.border, width=2, height=28).pack(fill="y", expand=True)
+
+            # Content column
+            content = tk.Frame(row, bg=p.bg_card, pady=2)
+            content.pack(side="left", fill="x", expand=True, pady=(0, 10))
+            tk.Label(
+                content,
+                text=f"{s['position']}. {s['title']}",
+                font=(FONT_FAMILY, 10, "bold" if st == "running" else "normal"),
+                fg=p.text_primary if st != "skipped" else p.text_muted,
+                bg=p.bg_card, anchor="w", justify="left",
+            ).pack(anchor="w")
+
+            meta_bits = [st.replace("_", " ")]
+            if ver:
+                meta_bits.append(f"verification: {ver}")
+            if s.get("depends_on"):
+                meta_bits.append(f"after step {s['depends_on']}")
+            if s.get("is_optional"):
+                meta_bits.append("optional")
+            tk.Label(
+                content,
+                text="  ·  ".join(meta_bits),
+                font=(FONT_FAMILY, 8), fg=node_col, bg=p.bg_card, anchor="w",
+            ).pack(anchor="w")
+
+            if s.get("blocked_reason"):
+                tk.Label(
+                    content, text=f"⚠ {s['blocked_reason']}",
+                    font=(FONT_FAMILY, 8), fg=p.status_approval, bg=p.bg_card,
+                    anchor="w", wraplength=500, justify="left",
+                ).pack(anchor="w", pady=(2, 0))
+            elif s.get("error"):
+                tk.Label(
+                    content, text=f"✕ {s['error']}",
+                    font=(FONT_FAMILY, 8), fg=p.status_error, bg=p.bg_card,
+                    anchor="w", wraplength=500, justify="left",
+                ).pack(anchor="w", pady=(2, 0))
+
+    # -- controller event dispatch ---------------------------------------
 
     def _handle_event(self, event: DesktopEvent) -> None:
         kind = event.kind
         pl = event.payload
         if kind == "message":
             self._append_message(
-                pl["role"],
-                pl["text"],
+                pl["role"], pl["text"],
                 timestamp=pl.get("time", ""),
                 is_error=pl.get("is_error", False),
             )
         elif kind == "system_message":
             self._append_system(
-                pl["text"],
-                level=pl.get("level", "info"),
+                pl["text"], level=pl.get("level", "info"),
                 timestamp=pl.get("time", ""),
             )
         elif kind == "clear_chat":
             self._clear_chat_display()
         elif kind == "state":
             state = pl["state"]
-            detail = pl.get("detail", state)
+            detail = pl.get("detail") or state_label(state)
             col = state_color(self.palette, state)
             self.orb.set_state(state)
+            self.welcome_core.set_state(state)
+            self.voice_core.set_state(state)
             self.status_badge.configure(text=f"● {detail}", fg=col)
-            if state == STATE_THINKING:
-                self.hint_label.configure(text="AETHRON is thinking… you can draft your next message.")
-            elif state == STATE_LISTENING:
+            self.rail_status_dot.configure(fg=col)
+            if state == STATE_LISTENING:
+                self.soundwave.set_mode("listening")
                 self.hint_label.configure(text="Listening for one utterance (push-to-talk)…")
             elif state == STATE_SPEAKING:
+                self.soundwave.set_mode("speaking")
                 self.hint_label.configure(text="Speaking response via TTS…")
+            elif state == STATE_THINKING:
+                self.soundwave.set_mode("idle")
+                self.hint_label.configure(text="AETHRON is thinking… you can draft your next message.")
             elif state == STATE_EXECUTING_MISSION:
-                self.hint_label.configure(text="Executing mission action…")
+                self.soundwave.set_mode("idle")
+                self.hint_label.configure(text="Executing mission step…")
             elif state == STATE_WAITING_APPROVAL:
-                self.hint_label.configure(text="Mission step waiting for your explicit approval.")
+                self.soundwave.set_mode("idle")
+                self.hint_label.configure(text="A mission step is awaiting your explicit approval.")
             else:
+                self.soundwave.set_mode("idle")
                 self.hint_label.configure(text="")
         elif kind == "voice_state":
             listening = bool(pl.get("listening"))
@@ -1375,6 +1277,9 @@ class AethronDesktopApp:
             )
             self.btn_stop_speak.configure(
                 state="normal" if speaking else "disabled"
+            )
+            self.composer_mic_btn.configure(
+                text="■" if listening else "🎤"
             )
             col = (
                 self.palette.status_listening if listening
@@ -1412,28 +1317,34 @@ class AethronDesktopApp:
             self._handle_event(event)
         self.root.after(POLL_INTERVAL_MS, self._poll_events)
 
-    def _animate_orb(self) -> None:
+    def _animate_loop(self) -> None:
         if self._destroyed:
             return
         if self._minimized:
-            self.root.after(ORB_MINIMIZED_MS, self._animate_orb)
+            self.root.after(CORE_MINIMIZED_MS, self._animate_loop)
             return
 
         self.orb.tick()
+        if self._active_view == "chat" and not self._has_messages:
+            self.welcome_core.tick()
+        elif self._active_view == "voice":
+            self.voice_core.tick()
+            self.soundwave.tick()
+
         self.activity_canvas.delete("all")
         state = self.controller.state
         if state in (STATE_THINKING, STATE_LISTENING, STATE_SPEAKING, STATE_EXECUTING_MISSION):
             w = max(1, self.activity_canvas.winfo_width())
-            seg = max(60, w // 5)
-            self._busy_bar_pos = (self._busy_bar_pos + 12) % (w + seg)
-            x1 = self._busy_bar_pos - seg
-            x2 = self._busy_bar_pos
+            seg = max(70, w // 5)
+            self._busy_bar_pos = (self._busy_bar_pos + 13) % (w + seg)
             col = state_color(self.palette, state)
-            self.activity_canvas.create_rectangle(x1, 0, x2, 3, fill=col, outline="")
-            delay = ORB_ACTIVE_MS
+            self.activity_canvas.create_rectangle(
+                self._busy_bar_pos - seg, 0, self._busy_bar_pos, 2, fill=col, outline=""
+            )
+            delay = CORE_ACTIVE_MS
         else:
-            delay = ORB_IDLE_MS
-        self.root.after(delay, self._animate_orb)
+            delay = CORE_IDLE_MS
+        self.root.after(delay, self._animate_loop)
 
     def _schedule_mission_poll(self) -> None:
         if self._destroyed:

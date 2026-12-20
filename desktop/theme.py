@@ -1,4 +1,8 @@
-"""Dark metallic visual theme tokens for AETHRON Desktop v1."""
+"""Premium dark cinematic design system tokens for AETHRON Desktop (Phase 3.4).
+
+Restrained obsidian/midnight surfaces paired with electric cyan, refined
+violet, and soft silver accents. Zero external dependencies.
+"""
 
 from __future__ import annotations
 
@@ -13,18 +17,24 @@ class ThemePalette:
     bg_header: str
     bg_sidebar: str
     bg_card: str
+    bg_elevated: str
     bg_input: str
     bg_user_msg: str
     bg_assistant_msg: str
     bg_system_msg: str
+    bg_hover: str
     border: str
     border_subtle: str
     text_primary: str
     text_secondary: str
     text_muted: str
+    silver: str
     accent: str
+    accent_secondary: str
     accent_dim: str
     accent_glow: str
+    glow_outer: str
+    glow_mid: str
     status_ready: str
     status_thinking: str
     status_listening: str
@@ -32,55 +42,65 @@ class ThemePalette:
     status_mission: str
     status_approval: str
     status_error: str
-    bg_hover: str = "#1B2840"
-    accent_violet: str = "#8B5CF6"
+    accent_violet: str
 
 
 _BASE: Dict[str, str] = {
-    "bg_root": "#090D14",
-    "bg_header": "#0C121E",
-    "bg_sidebar": "#0D1422",
-    "bg_card": "#121B2D",
-    "bg_input": "#0F1726",
-    "bg_user_msg": "#15233B",
-    "bg_assistant_msg": "#10182A",
-    "bg_system_msg": "#181C29",
-    "bg_hover": "#1B2840",
-    "border": "#22304A",
-    "border_subtle": "#182338",
-    "text_primary": "#E8EFF9",
-    "text_secondary": "#A7B6CE",
-    "text_muted": "#6D7E9A",
-    "status_ready": "#34D399",
-    "status_thinking": "#38BDF8",
-    "status_listening": "#A78BFA",
+    "bg_root": "#080B12",
+    "bg_header": "#0B0F1A",
+    "bg_sidebar": "#0A0E18",
+    "bg_card": "#121A2A",
+    "bg_elevated": "#182336",
+    "bg_input": "#101827",
+    "bg_user_msg": "#141E31",
+    "bg_assistant_msg": "#0D1320",
+    "bg_system_msg": "#131926",
+    "bg_hover": "#1D2A40",
+    "border": "#22314A",
+    "border_subtle": "#162033",
+    "text_primary": "#F0F4FA",
+    "text_secondary": "#9BAAC0",
+    "text_muted": "#61728C",
+    "silver": "#C9D5E5",
+    "status_ready": "#4ADE9A",
+    "status_thinking": "#54D6F5",
+    "status_listening": "#9B8CFF",
     "status_speaking": "#60A5FA",
-    "status_mission": "#F59E0B",
-    "status_approval": "#FBBF24",
+    "status_mission": "#FBBF24",
+    "status_approval": "#F59E0B",
     "status_error": "#F87171",
-    "accent_violet": "#8B5CF6",
+    "accent_violet": "#9B8CFF",
 }
 
 THEMES: Dict[str, ThemePalette] = {
     "cyan": ThemePalette(
         name="cyan",
-        accent="#38BDF8",
-        accent_dim="#1E4B68",
-        accent_glow="#0C2B40",
+        accent="#54D6F5",
+        accent_secondary="#9B8CFF",
+        accent_dim="#1C4E63",
+        accent_glow="#0D2736",
+        glow_outer="#0C1726",
+        glow_mid="#0F2537",
         **_BASE,
     ),
     "violet": ThemePalette(
         name="violet",
-        accent="#A78BFA",
-        accent_dim="#423370",
-        accent_glow="#21183B",
+        accent="#9B8CFF",
+        accent_secondary="#54D6F5",
+        accent_dim="#3C316E",
+        accent_glow="#1D173A",
+        glow_outer="#121024",
+        glow_mid="#1A1736",
         **_BASE,
     ),
     "emerald": ThemePalette(
         name="emerald",
-        accent="#34D399",
-        accent_dim="#1B5643",
-        accent_glow="#0E2C22",
+        accent="#4ADE9A",
+        accent_secondary="#54D6F5",
+        accent_dim="#19523D",
+        accent_glow="#0D2920",
+        glow_outer="#0B1917",
+        glow_mid="#0F2621",
         **_BASE,
     ),
 }
@@ -101,3 +121,16 @@ def state_color(palette: ThemePalette, state: str) -> str:
         "error": palette.status_error,
         "unavailable": palette.status_error,
     }.get(state, palette.text_muted)
+
+
+def state_label(state: str) -> str:
+    return {
+        "ready": "Ready",
+        "thinking": "Thinking",
+        "listening": "Listening",
+        "speaking": "Speaking",
+        "executing_mission": "Executing Mission",
+        "waiting_for_approval": "Awaiting Approval",
+        "error": "Error",
+        "unavailable": "Unavailable",
+    }.get(state, state.replace("_", " ").title())

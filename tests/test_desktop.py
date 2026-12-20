@@ -337,7 +337,7 @@ class DesktopControllerTests(unittest.TestCase):
         app = AethronDesktopApp(controller=self.ctrl, root=root)
         root.update_idletasks()
 
-        # Verify all presence-orb states render without error.
+        # Verify all presence-orb states render without error (compact + large).
         for st in (
             STATE_READY,
             STATE_THINKING,
@@ -350,6 +350,45 @@ class DesktopControllerTests(unittest.TestCase):
         ):
             app.orb.set_state(st)
             app.orb.tick()
+            app.welcome_core.set_state(st)
+            app.welcome_core.tick()
+            app.voice_core.set_state(st)
+            app.voice_core.tick()
+
+        # Verify soundwave modes.
+        for mode in ("idle", "listening", "speaking", "idle"):
+            app.soundwave.set_mode(mode)
+            app.soundwave.tick()
+
+        # Verify navigation rail switching across all 4 views.
+        for view in ("missions", "voice", "settings", "chat"):
+            app._select_view(view)
+            self.assertEqual(app._active_view, view)
+
+        # Verify welcome -> feed -> welcome transition.
+        self.assertFalse(app._has_messages)
+        app._append_message("user", "Hello AETHRON", "12:00")
+        self.assertTrue(app._has_messages)
+        app._clear_chat_display()
+        self.assertFalse(app._has_messages)
+
+        # Verify Mission Control Center timeline renders steps cleanly.
+        app._render_missions([{
+            "id": "m1",
+            "title": "Demo Mission",
+            "goal_text": "Verify timeline",
+            "status": "partial_success",
+            "outcome": "partial_success",
+            "total_steps": 3,
+            "completed": 1,
+            "error": "",
+            "steps": [
+                {"position": 1, "title": "Check", "status": "completed", "verification_outcome": "verified"},
+                {"position": 2, "title": "Risky", "status": "failed", "error": "boom"},
+                {"position": 3, "title": "Next", "status": "blocked", "blocked_reason": "prereq failed"},
+            ],
+        }])
+        self.assertEqual(len(app.timeline_inner.winfo_children()), 3)
 
         # Verify live theme switching refreshes surfaces cleanly.
         for theme in ("violet", "emerald", "cyan"):
