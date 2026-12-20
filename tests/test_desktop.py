@@ -384,6 +384,10 @@ class DesktopControllerTests(unittest.TestCase):
                 self.assertIsNotNone(t)
                 t.join(timeout=5)
                 self.assertFalse(self.ctrl.is_listening)
+                # Wait for the spawned chat turn to finish before the next push-to-talk.
+                deadline = time.time() + 5
+                while time.time() < deadline and self.ctrl.is_thinking:
+                    time.sleep(0.02)
             t_tts = self.ctrl.test_voice_output()
             self.assertIsNotNone(t_tts)
             t_tts.join(timeout=5)
