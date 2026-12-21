@@ -121,6 +121,11 @@ class CognitiveCycleRecord:
     experience_advice: Optional[Dict[str, Any]] = None
     strategy_selection_detail: Optional[Dict[str, Any]] = None
     strategy_switches: List[Dict[str, Any]] = field(default_factory=list)
+    prediction_record: Optional[Dict[str, Any]] = None
+    prediction_error: Optional[Dict[str, Any]] = None
+    pel_lessons_used: List[str] = field(default_factory=list)
+    pel_contradictions: List[str] = field(default_factory=list)
+    pel_candidate_lesson: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -153,6 +158,11 @@ class CognitiveCycleRecord:
             "experience_advice": dict(self.experience_advice) if self.experience_advice else None,
             "strategy_selection_detail": dict(self.strategy_selection_detail) if self.strategy_selection_detail else None,
             "strategy_switches": list(self.strategy_switches),
+            "prediction_record": dict(self.prediction_record) if self.prediction_record else None,
+            "prediction_error": dict(self.prediction_error) if self.prediction_error else None,
+            "pel_lessons_used": list(self.pel_lessons_used),
+            "pel_contradictions": list(self.pel_contradictions),
+            "pel_candidate_lesson": dict(self.pel_candidate_lesson) if self.pel_candidate_lesson else None,
         }
 
 
@@ -171,6 +181,9 @@ class IntegratedCognitiveLoop:
         experience_store: Optional[Any] = None,
         strategy_selector_engine: Optional[Any] = None,
         max_strategy_switches: int = 2,
+        prediction_error_store: Optional[Any] = None,
+        pel_include_simulated: bool = True,
+        pel_min_confidence: float = 0.25,
         capabilities: Optional[Dict[str, Any]] = None,
         limits: Optional[CognitiveCycleLimits] = None,
     ) -> None:
@@ -183,11 +196,15 @@ class IntegratedCognitiveLoop:
         self.experience_store = experience_store
         self.strategy_selector_engine = strategy_selector_engine
         self.max_strategy_switches = max(0, int(max_strategy_switches))
+        self.prediction_error_store = prediction_error_store
+        self.pel_include_simulated = bool(pel_include_simulated)
+        self.pel_min_confidence = float(pel_min_confidence)
         self.capabilities = dict(capabilities or {})
         self.limits = limits or CognitiveCycleLimits()
         self._cancel_event = threading.Event()
         self._history: List[CognitiveCycleRecord] = []
         self._last_goal_type: str = "general"
+        self._active_prediction: Optional[Any] = None
 
     def cancel(self) -> None:
         """Signal cooperative cancellation for the active cognitive cycle."""
@@ -281,6 +298,7 @@ class IntegratedCognitiveLoop:
 
         cycle_id = f"cog_{uuid.uuid4().hex[:10]}"
         gid = goal_id or f"goal_{uuid.uuid4().hex[:8]}"
+        self._active_prediction = None
         rec = CognitiveCycleRecord(
             cycle_id=cycle_id,
             goal_id=gid,
@@ -649,6 +667,48 @@ class IntegratedCognitiveLoop:
                 f"Selected strategy='{rec.selected_strategy}'.",
             )
 
+            # 3d-bis. Phase 7.2: Retrieve PEL candidate lessons & record PRE-EXECUTION prediction.
+            pel_lessons_ctx: List[Dict[str, Any]] = []
+            if self.prediction_error_store is not None and getattr(self.prediction_error_store, "enabled", False):
+                try:
+                    from core.intelligence.prediction_error_learning import (
+                        PredictionRecord,
+                        retrieve_applicable_lessons,
+                    )
+
+                    loaded_lessons = self.prediction_error_store.load_candidate_lessons(limit=50)
+                    pel_ret = retrieve_applicable_lessons(
+                        user_goal,
+                        loaded_lessons,
+                        min_confidence=self.pel_min_confidence,
+                        include_simulated=self.pel_include_simulated,
+                    )
+                    pel_lessons_ctx = pel_ret["lessons"]
+                    rec.pel_lessons_used = list(pel_ret["lesson_ids"])
+                    rec.pel_contradictions = list(pel_ret["contradictions"])
+
+                    pred = PredictionRecord(
+                        prediction_id=f"pred_{uuid.uuid4().hex[:8]}",
+                        task_ref=rec.goal_id,
+                        predicted_outcome="completed_verified",
+                        predicted_state_changes=[],
+                        predicted_risks=["unverified_output"] if not use_shadow_world else ["simulation_only"],
+                        expected_evidence=["independent_verification"],
+                        confidence=0.70 if not gaps else 0.45,
+                        provenance=f"cognitive_loop:{rec.selected_strategy}",
+                        simulated=bool(use_shadow_world or rec.simulation is not None),
+                    )
+                    self._active_prediction = pred
+                    rec.prediction_record = pred.to_dict()
+                    self.prediction_error_store.save_prediction(pred)
+                    self._transition(
+                        rec, "pre_execution_prediction",
+                        f"Recorded prediction '{pred.prediction_id}' (simulated={pred.simulated}, conf={pred.confidence:.2f}) before execution.",
+                    )
+                except Exception as exc:
+                    rec.limitations.append(f"PEL pre-execution hook skipped: {exc}")
+                    self._active_prediction = None
+
             # 3e. Execution (Master Agent Coordinator or injected executor_fn).
             if self._cancel_event.is_set():
                 return self._finish(
@@ -711,6 +771,8 @@ class IntegratedCognitiveLoop:
                 "unresolved_contradiction": unresolved_contradiction,
                 "recovery_attempt": rec.recovery_attempts,
                 "strategy_switches": 0,
+                "pel_lessons": list(pel_lessons_ctx),
+                "pel_contradictions": list(rec.pel_contradictions),
             }
             while True:
                 if self._cancel_event.is_set():
@@ -842,6 +904,38 @@ class IntegratedCognitiveLoop:
                 self.experience_store.record_from_cycle(rec, goal_type=self._last_goal_type)
             except Exception:
                 pass
+        if (
+            self._active_prediction is not None
+            and self.prediction_error_store is not None
+            and getattr(self.prediction_error_store, "enabled", False)
+        ):
+            try:
+                from core.intelligence.prediction_error_learning import (
+                    evaluate_prediction_error,
+                    generate_candidate_lesson,
+                )
+
+                obs_outcome = None if outcome == OUTCOME_CANCELLED else outcome
+                p_err = evaluate_prediction_error(
+                    self._active_prediction,
+                    observed_outcome=obs_outcome,
+                    observed_verified=rec.verified,
+                    observed_simulated=bool(self._active_prediction.simulated),
+                    evidence_available=(outcome != OUTCOME_CANCELLED),
+                )
+                rec.prediction_error = p_err.to_dict()
+                self.prediction_error_store.save_error(p_err)
+                cand_les = generate_candidate_lesson(
+                    p_err,
+                    context_tags=[self._last_goal_type, rec.selected_strategy] + rec.original_goal.lower().split()[:5],
+                )
+                if cand_les is not None:
+                    rec.pel_candidate_lesson = cand_les.to_dict()
+                    self.prediction_error_store.save_lesson(cand_les)
+            except Exception as exc:
+                rec.limitations.append(f"PEL post-execution evaluation skipped: {exc}")
+            finally:
+                self._active_prediction = None
         self._history.append(rec)
         if len(self._history) > 50:
             self._history = self._history[-50:]
@@ -862,6 +956,8 @@ def format_trace_summary(record: CognitiveCycleRecord) -> str:
         lines.append(f"Knowledge gaps: {len(record.knowledge_gaps)}")
     if record.simulation:
         lines.append(f"Shadow World: simulated={record.simulation.get('simulated')}, verified={record.simulation.get('verified')}")
+    if record.prediction_error:
+        lines.append(f"Prediction Error: {record.prediction_error.get('error_type')} (lessons_used={len(record.pel_lessons_used)})")
     if record.strategy_switches:
         for sw in record.strategy_switches:
             lines.append(f"Switch: {sw['from']} -> {sw['to']} ({sw['trigger']})")

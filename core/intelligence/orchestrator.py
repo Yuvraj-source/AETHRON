@@ -165,13 +165,14 @@ class AethronOrchestrator:
         world_model=None,
         experience_store=None,
         strategy_selector_engine=None,
+        prediction_error_store=None,
         capabilities=None,
         use_shadow_world: bool = False,
         use_agent_coordinator: bool = False,
         permission_granted: bool = False,
         **kwargs,
     ):
-        """Execute a bounded, inspectable integrated cognitive cycle (Phase 5.5–5.8)."""
+        """Execute a bounded, inspectable integrated cognitive cycle (Phase 5.5–7.2)."""
         from core.intelligence.cognitive_loop import IntegratedCognitiveLoop
 
         coordinator = self.get_agent_coordinator(world_model=world_model) if use_agent_coordinator else None
@@ -183,6 +184,7 @@ class AethronOrchestrator:
             outcome_learner=self.outcome_learner,
             experience_store=experience_store,
             strategy_selector_engine=strategy_selector_engine,
+            prediction_error_store=prediction_error_store,
             capabilities=capabilities,
         )
         return loop.run(

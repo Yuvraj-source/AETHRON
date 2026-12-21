@@ -507,6 +507,63 @@ class PredictionErrorStore:
         finally:
             conn.close()
 
+    def load_candidate_lessons(self, limit: int = 50) -> List[CandidateLesson]:
+        out: List[CandidateLesson] = []
+        for d in self.list_lessons(limit=limit):
+            try:
+                out.append(CandidateLesson(
+                    lesson_id=d["lesson_id"],
+                    error_id=d["error_id"],
+                    failed_assumption=d["failed_assumption"],
+                    discrepancy=d["discrepancy"],
+                    lesson_text=d["lesson_text"],
+                    applicable_contexts=list(d.get("applicable_contexts") or []),
+                    excluded_contexts=list(d.get("excluded_contexts") or []),
+                    confidence=float(d.get("confidence", 0.3)),
+                    evidence_refs=list(d.get("evidence_refs") or []),
+                    expected_behavior_change=d.get("expected_behavior_change", ""),
+                    testable_prediction=d.get("testable_prediction", ""),
+                    polarity=d.get("polarity", "verify"),
+                    status=PELessonStatus(d.get("status", "candidate")),
+                    simulated_source=bool(d.get("simulated_source", True)),
+                    created_at=d.get("created_at", _now_iso()),
+                ))
+            except Exception:
+                continue
+        return out
+
+    def get_summary(self) -> Dict[str, Any]:
+        if not self.enabled:
+            return {
+                "enabled": False,
+                "mechanism_version": MECHANISM_VERSION,
+                "predictions": 0,
+                "errors": 0,
+                "candidate_lessons": 0,
+            }
+        conn = self._connect()
+        try:
+            preds = conn.execute("SELECT COUNT(*) FROM pe_predictions").fetchone()[0]
+            errs = conn.execute("SELECT COUNT(*) FROM pe_errors").fetchone()[0]
+            less = conn.execute("SELECT COUNT(*) FROM pe_lessons").fetchone()[0]
+            return {
+                "enabled": True,
+                "mechanism_version": MECHANISM_VERSION,
+                "predictions": int(preds),
+                "errors": int(errs),
+                "candidate_lessons": int(less),
+            }
+        except Exception:
+            return {
+                "enabled": False,
+                "mechanism_version": MECHANISM_VERSION,
+                "predictions": 0,
+                "errors": 0,
+                "candidate_lessons": 0,
+            }
+        finally:
+            conn.close()
+
 
 def run_pel_benchmark_comparison(
     suite: BenchmarkSuiteSpec,

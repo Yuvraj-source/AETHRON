@@ -66,12 +66,14 @@ class IntelligenceViewController:
         store_error: str = "",
         adoption_manager: Optional[Any] = None,
         research_store: Optional[Any] = None,
+        pel_store: Optional[Any] = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.goal_store = goal_store
         self.world_model = world_model
         self.adoption_manager = adoption_manager
         self.research_store = research_store
+        self.pel_store = pel_store
         self._busy = False
         self._engine: Optional[ProactiveEngine] = None
         self.proactive_scheduler: Optional[ProactiveScheduler] = proactive_scheduler
@@ -278,6 +280,11 @@ class IntelligenceViewController:
         if self.research_store is None or not getattr(self.research_store, "enabled", False):
             return {"enabled": False, "hypotheses": []}
         return {"enabled": True, "hypotheses": self.research_store.list_hypotheses(limit=limit)}
+
+    def get_pel_summary(self) -> Dict[str, Any]:
+        if self.pel_store is None or not hasattr(self.pel_store, "get_summary"):
+            return {"enabled": False, "predictions": 0, "errors": 0, "candidate_lessons": 0}
+        return self.pel_store.get_summary()
 
 
 # ---------------------------------------------------------------------------
