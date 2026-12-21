@@ -119,6 +119,8 @@ class CognitiveCycleRecord:
     limitations: List[str] = field(default_factory=list)
     agent_outcome: Optional[Dict[str, Any]] = None
     experience_advice: Optional[Dict[str, Any]] = None
+    strategy_selection_detail: Optional[Dict[str, Any]] = None
+    strategy_switches: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -149,6 +151,8 @@ class CognitiveCycleRecord:
             "limitations": list(self.limitations),
             "agent_outcome": dict(self.agent_outcome) if self.agent_outcome else None,
             "experience_advice": dict(self.experience_advice) if self.experience_advice else None,
+            "strategy_selection_detail": dict(self.strategy_selection_detail) if self.strategy_selection_detail else None,
+            "strategy_switches": list(self.strategy_switches),
         }
 
 
@@ -165,6 +169,8 @@ class IntegratedCognitiveLoop:
         recovery_controller: Optional[RecoveryController] = None,
         outcome_learner: Optional[OutcomeLearner] = None,
         experience_store: Optional[Any] = None,
+        strategy_selector_engine: Optional[Any] = None,
+        max_strategy_switches: int = 2,
         capabilities: Optional[Dict[str, Any]] = None,
         limits: Optional[CognitiveCycleLimits] = None,
     ) -> None:
@@ -175,6 +181,8 @@ class IntegratedCognitiveLoop:
         self.recovery_controller = recovery_controller or RecoveryController(max_attempts=2)
         self.outcome_learner = outcome_learner
         self.experience_store = experience_store
+        self.strategy_selector_engine = strategy_selector_engine
+        self.max_strategy_switches = max(0, int(max_strategy_switches))
         self.capabilities = dict(capabilities or {})
         self.limits = limits or CognitiveCycleLimits()
         self._cancel_event = threading.Event()
@@ -614,7 +622,20 @@ class IntegratedCognitiveLoop:
 
             selector = strategy_selector or self._default_strategy
             chosen = selector(goal_spec, gaps, evidence_history)
-            if strategy_selector is None and advice_obj is not None:
+            if strategy_selector is None and self.strategy_selector_engine is not None:
+                try:
+                    sel = self.strategy_selector_engine.select(
+                        goal_spec,
+                        has_gaps=bool(gaps),
+                        has_conflict=unresolved_contradiction,
+                        capabilities=caps,
+                        experience_advice=advice_obj,
+                    )
+                    chosen = sel.selected_strategy.strategy_id
+                    rec.strategy_selection_detail = sel.to_dict()
+                except Exception:
+                    pass
+            elif strategy_selector is None and advice_obj is not None:
                 if (
                     advice_obj.recommended_strategy
                     and advice_obj.recommended_strategy not in advice_obj.avoid_strategies
@@ -681,13 +702,15 @@ class IntegratedCognitiveLoop:
                     verified=False, v_status="unverified",
                 )
 
-            # Execute with bounded recovery on transient failures.
+            # Execute with bounded recovery on transient failures and adaptive strategy switching.
+            excluded_strategies: Set[str] = set()
             context = {
                 "strategy": rec.selected_strategy,
                 "known_facts": list(rec.known_facts),
                 "evidence_evaluation": list(rec.evidence_evaluation),
                 "unresolved_contradiction": unresolved_contradiction,
                 "recovery_attempt": rec.recovery_attempts,
+                "strategy_switches": 0,
             }
             while True:
                 if self._cancel_event.is_set():
@@ -710,6 +733,39 @@ class IntegratedCognitiveLoop:
                         f"Transient failure ({err or 'error'}); retry recovery {rec.recovery_attempts}/{lim.max_recoveries}.",
                     )
                     continue
+
+                if status == "failed" and self.strategy_selector_engine is not None and len(rec.strategy_switches) < self.max_strategy_switches:
+                    from core.intelligence.strategies import (
+                        SWITCH_REPEATED_FAILURE,
+                        SWITCH_TOOL_FAILURE,
+                        propose_alternatives,
+                    )
+                    trigger = str(exec_res.get("switch_trigger") or (SWITCH_REPEATED_FAILURE if rec.recovery_attempts > 0 else SWITCH_TOOL_FAILURE))
+                    excluded_strategies.add(rec.selected_strategy)
+                    alts = propose_alternatives(
+                        rec.selected_strategy,
+                        trigger,
+                        registry=self.strategy_selector_engine.registry,
+                        capabilities=caps,
+                        excluded=excluded_strategies,
+                    )
+                    if alts:
+                        next_strat = alts[0].strategy_id
+                        prev_strat = rec.selected_strategy
+                        rec.strategy_switches.append({
+                            "from": prev_strat,
+                            "to": next_strat,
+                            "trigger": trigger,
+                            "reason": str(err or "Primary strategy failed."),
+                        })
+                        rec.selected_strategy = next_strat
+                        context["strategy"] = next_strat
+                        context["strategy_switches"] = len(rec.strategy_switches)
+                        self._transition(
+                            rec, "strategy_switch",
+                            f"Switched strategy '{prev_strat}' -> '{next_strat}' (trigger={trigger}).",
+                        )
+                        continue
 
                 if status == "failed":
                     return self._finish(
@@ -790,3 +846,25 @@ class IntegratedCognitiveLoop:
         if len(self._history) > 50:
             self._history = self._history[-50:]
         return rec
+
+
+def format_trace_summary(record: CognitiveCycleRecord) -> str:
+    """Render a compact, safe, human-readable cognitive trace summary."""
+    lines = [
+        f"Cycle: {record.cycle_id} | Goal: {record.original_goal}",
+        f"Outcome: {record.final_outcome} (verified={record.verified}, status={record.verification_status})",
+        f"Strategy: {record.selected_strategy} | Cycles: {record.cycle_count} | Recoveries: {record.recovery_attempts} | Switches: {len(record.strategy_switches)}",
+    ]
+    if record.strategy_selection_detail:
+        alts = record.strategy_selection_detail.get("alternatives") or []
+        lines.append(f"Alternatives considered: {', '.join(alts) if alts else 'none'}")
+    if record.knowledge_gaps:
+        lines.append(f"Knowledge gaps: {len(record.knowledge_gaps)}")
+    if record.simulation:
+        lines.append(f"Shadow World: simulated={record.simulation.get('simulated')}, verified={record.simulation.get('verified')}")
+    if record.strategy_switches:
+        for sw in record.strategy_switches:
+            lines.append(f"Switch: {sw['from']} -> {sw['to']} ({sw['trigger']})")
+    if record.limitations:
+        lines.append(f"Limitations: {'; '.join(record.limitations[:3])}")
+    return "\n".join(lines)
