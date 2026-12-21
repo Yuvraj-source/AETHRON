@@ -34,6 +34,7 @@ from core.memory.memory_store import (
     get_memories as _mem_get_memories,
     get_relevant_memories as _mem_get_relevant,
 )
+from core.automation.skills import AUTOMATION_SKILLS
 from core.research.skill import WebResearchSkill
 
 
@@ -562,6 +563,7 @@ BUILTIN_SKILLS: List[Skill] = [
     WebsiteOpenSkill(),
     ScreenshotSkill(),
     WebResearchSkill(),
+    *AUTOMATION_SKILLS,
 ]
 
 
