@@ -496,8 +496,9 @@ class OutcomeLearner:
     Never modifies prompts, safety policies, identity, or application code.
     """
 
-    def __init__(self, max_records: int = 200) -> None:
+    def __init__(self, max_records: int = 200, min_samples: int = 5) -> None:
         self._records: Deque[OutcomeSignal] = deque(maxlen=max(10, int(max_records)))
+        self.min_samples = max(1, int(min_samples))
 
     def record(self, signal: OutcomeSignal) -> None:
         self._records.append(signal)
@@ -515,28 +516,73 @@ class OutcomeLearner:
             )
         )
 
-    def provider_stats(self, provider: str) -> Dict[str, Any]:
+    def provider_stats(self, provider: str, min_samples: Optional[int] = None) -> Dict[str, Any]:
+        req = self.min_samples if min_samples is None else max(1, int(min_samples))
         hits = [r for r in self._records if r.provider == provider]
         if not hits:
-            return {"count": 0, "success_rate": None, "correction_count": 0}
+            return {
+                "count": 0,
+                "success_rate": None,
+                "verified_rate": None,
+                "correction_count": 0,
+                "min_samples": req,
+                "reliable_sample": False,
+            }
         ok = sum(1 for r in hits if r.succeeded)
+        ver = sum(1 for r in hits if r.verified)
         corr = sum(1 for r in hits if r.required_correction or r.user_corrected)
         return {
             "count": len(hits),
             "success_rate": round(ok / len(hits), 3),
+            "verified_rate": round(ver / len(hits), 3),
             "correction_count": corr,
+            "min_samples": req,
+            "reliable_sample": (len(hits) >= req),
         }
 
-    def skill_stats(self, skill_name: str) -> Dict[str, Any]:
+    def strategy_stats(self, strategy: str, min_samples: Optional[int] = None) -> Dict[str, Any]:
+        req = self.min_samples if min_samples is None else max(1, int(min_samples))
+        hits = [r for r in self._records if r.strategy == strategy]
+        if not hits:
+            return {
+                "count": 0,
+                "success_rate": None,
+                "verified_rate": None,
+                "min_samples": req,
+                "reliable_sample": False,
+            }
+        ok = sum(1 for r in hits if r.succeeded)
+        ver = sum(1 for r in hits if r.verified)
+        return {
+            "count": len(hits),
+            "success_rate": round(ok / len(hits), 3),
+            "verified_rate": round(ver / len(hits), 3),
+            "min_samples": req,
+            "reliable_sample": (len(hits) >= req),
+        }
+
+    def skill_stats(self, skill_name: str, min_samples: int = 3) -> Dict[str, Any]:
+        req = max(1, int(min_samples))
         hits = [r for r in self._records if r.skill_name == skill_name]
         if not hits:
-            return {"count": 0, "success_rate": None, "unreliable": False}
+            return {
+                "count": 0,
+                "success_rate": None,
+                "verified_rate": None,
+                "min_samples": req,
+                "reliable_sample": False,
+                "unreliable": False,
+            }
         ok = sum(1 for r in hits if r.succeeded)
+        ver = sum(1 for r in hits if r.verified)
         rate = round(ok / len(hits), 3)
         return {
             "count": len(hits),
             "success_rate": rate,
-            "unreliable": (len(hits) >= 3 and rate < 0.5),
+            "verified_rate": round(ver / len(hits), 3),
+            "min_samples": req,
+            "reliable_sample": (len(hits) >= req),
+            "unreliable": (len(hits) >= req and rate < 0.5),
         }
 
     @property
