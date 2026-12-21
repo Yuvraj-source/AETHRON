@@ -147,6 +147,225 @@ class RoutedVisualResult:
         return asdict(self)
 
 
+@dataclass
+class UnifiedPerceptionResult:
+    """Phase 8.3 structured perception contract distinguishing evidence layers."""
+
+    visual_observations: List[str] = field(default_factory=list)
+    recognized_objects: List[str] = field(default_factory=list)
+    ocr_text: str = ""
+    ocr_confidence: Optional[float] = None
+    spatial_relationships: List[str] = field(default_factory=list)
+    inferences: List[str] = field(default_factory=list)
+    uncertainties: List[str] = field(default_factory=list)
+    source_metadata: Dict[str, Any] = field(default_factory=dict)
+    combined_answer: str = ""
+    status: str = "failed"
+    verified: bool = False  # Hard invariant: never independently verified ground truth.
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def compose_unified_answer(
+    *,
+    vision_ok: bool,
+    vision_text: str,
+    ocr_status: str,
+    ocr_text: str,
+    ocr_conf: Optional[float],
+    vision_err: Optional[str] = None,
+    ocr_err: Optional[str] = None,
+    task_type: str = TASK_SCENE_DESCRIPTION,
+) -> UnifiedPerceptionResult:
+    """Compose one natural, coherent, evidence-grounded perception answer.
+
+    Avoids raw concatenation, preserves OCR confidence and source attribution,
+    marks low-confidence text uncertain, and never fabricates missing details.
+    """
+    res = UnifiedPerceptionResult(verified=False)
+    sentences: List[str] = []
+
+    if vision_ok and vision_text:
+        clean_v = vision_text.strip()
+        if not clean_v.endswith((".", "!", "?")):
+            clean_v += "."
+        res.visual_observations.append(clean_v)
+        sentences.append(clean_v)
+    elif vision_err:
+        res.uncertainties.append(f"Visual inference unavailable: {vision_err}")
+
+    if ocr_status == "ok" and ocr_text:
+        res.ocr_text = ocr_text.strip()
+        res.ocr_confidence = ocr_conf
+        if ocr_conf is not None and ocr_conf < 0.65:
+            sentences.append(
+                f"OCR detected possible text reading '{res.ocr_text}' "
+                f"(low confidence {ocr_conf:.2f}; unverified)."
+            )
+            res.uncertainties.append(
+                f"Low-confidence OCR reading ({ocr_conf:.2f}); text may be blurry, rotated, or incomplete."
+            )
+        elif ocr_conf is not None:
+            sentences.append(
+                f"OCR detected the text '{res.ocr_text}' (confidence {ocr_conf:.2f}, unverified)."
+            )
+        else:
+            sentences.append(f"OCR detected the text '{res.ocr_text}' (unverified).")
+    elif ocr_status == "no_text" and task_type in (TASK_TEXT_READING, TASK_MIXED_VISUAL_TEXT):
+        sentences.append("No readable text was detected in this frame.")
+        res.uncertainties.append("Text may be absent, blurry, rotated, or too small to read.")
+    elif ocr_status == "failed" and ocr_err:
+        res.uncertainties.append(f"OCR failed: {ocr_err}")
+
+    if task_type == TASK_AMBIGUOUS:
+        res.uncertainties.append("Question was ambiguous; routed conservatively to general perception.")
+
+    if vision_ok and ocr_status == "ok" and res.ocr_text:
+        res.status = "ok"
+    elif vision_ok and task_type == TASK_SCENE_DESCRIPTION and ocr_status in ("no_text", "not_run"):
+        res.status = "ok"
+    elif vision_ok and ocr_status in ("no_text", "failed"):
+        res.status = "partial" if task_type == TASK_MIXED_VISUAL_TEXT else "ok"
+    elif ocr_status == "ok" and res.ocr_text:
+        res.status = "ok" if task_type == TASK_TEXT_READING else "partial"
+    elif ocr_status == "no_text" and task_type == TASK_TEXT_READING:
+        res.status = "no_text"
+    else:
+        res.status = "failed"
+
+    res.combined_answer = " ".join(sentences).strip() or (
+        f"Unable to produce a grounded visual answer ({vision_err or ocr_err or res.status})."
+    )
+    return res
+
+
+def run_unified_perception(
+    image_path: Optional[str | Path],
+    question: str,
+    *,
+    frame_bytes: Optional[bytes] = None,
+    frame_age_s: float = 0.0,
+    max_frame_age_s: float = 15.0,
+    camera_available: bool = True,
+    camera_active: bool = True,
+    model: Optional[str] = None,
+    ocr_fn: Optional[Callable[..., Any]] = None,
+    vision_fn: Optional[Callable[..., Any]] = None,
+    on_stage: Optional[Callable[[str], None]] = None,
+) -> UnifiedPerceptionResult:
+    """Phase 8.3 unified perception entry point used by Ask AETHRON.
+
+    Runs visual perception and OCR automatically on the exact same frame hash
+    whenever appropriate, returning one coherent grounded response.
+    """
+    t0 = time.monotonic()
+    q = (question or "").strip()
+    task_type = classify_visual_question_route(q)
+
+    def _stage(label: str) -> None:
+        if on_stage:
+            on_stage(label)
+
+    _stage("Analyzing image")
+    if not camera_available:
+        return UnifiedPerceptionResult(
+            status=STATUS_CAMERA_UNAVAILABLE,
+            uncertainties=["Camera hardware is unavailable."],
+            combined_answer="Camera is unavailable. Cannot inspect visual content.",
+            source_metadata={"task_type": task_type, "grounding_status": STATUS_CAMERA_UNAVAILABLE},
+        )
+
+    raw_bytes = frame_bytes
+    path_obj = Path(image_path) if image_path else None
+    if raw_bytes is None and path_obj is not None and path_obj.is_file():
+        raw_bytes = path_obj.read_bytes()
+
+    if not raw_bytes or path_obj is None:
+        return UnifiedPerceptionResult(
+            status=STATUS_BLOCKED_MISSING_VISUAL_EVIDENCE,
+            uncertainties=["No live camera frame or image supplied."],
+            combined_answer="No live camera frame or image is available for this visual request.",
+            source_metadata={"task_type": task_type, "grounding_status": STATUS_BLOCKED_MISSING_VISUAL_EVIDENCE},
+        )
+
+    fhash = compute_frame_hash(raw_bytes)
+    fdims = extract_png_dimensions(raw_bytes)
+    if frame_age_s > max_frame_age_s:
+        return UnifiedPerceptionResult(
+            status=STATUS_STALE_FRAME,
+            uncertainties=["Supplied frame exceeded freshness threshold."],
+            combined_answer="The supplied frame is stale and cannot be treated as current live evidence. Capture a fresh frame first.",
+            source_metadata={
+                "task_type": task_type,
+                "frame_hash": fhash,
+                "frame_dimensions": fdims,
+                "frame_stale": True,
+                "grounding_status": STATUS_STALE_FRAME,
+            },
+        )
+
+    call_ocr = ocr_fn or (lambda p: extract_text_from_image(p, delete_after=False))
+    call_vision = vision_fn or (
+        lambda p, prompt, mdl: run_vision_inference(
+            p, question=prompt, model=mdl, image_source="webcam", retained=False, delete_after=False
+        )
+    )
+
+    vis_status = "not_run"
+    vis_engine: Optional[str] = None
+    vis_text = ""
+    vis_err: Optional[str] = None
+    vis_objs: List[str] = []
+
+    if task_type != TASK_TEXT_READING:
+        _stage("Analyzing image → Recognizing objects")
+        vis_res = call_vision(path_obj, q, model)
+        vis_status = str(getattr(vis_res, "status", "failed") or "failed")
+        vis_engine = getattr(vis_res, "model", model)
+        vis_text = str(getattr(vis_res, "description", "") or "").strip()
+        vis_err = getattr(vis_res, "error", None)
+        vis_objs = list(getattr(vis_res, "detected_objects", []) or [])
+
+    _stage("Analyzing image → Recognizing objects → Extracting text")
+    ocr_res = call_ocr(path_obj)
+    ocr_status = str(getattr(ocr_res, "status", "failed") or "failed")
+    ocr_engine = getattr(ocr_res, "engine", None)
+    ocr_text = str(getattr(ocr_res, "extracted_text", "") or "").strip()
+    ocr_conf = getattr(ocr_res, "confidence", None)
+    ocr_err = getattr(ocr_res, "error", None)
+
+    _stage("Analyzing image → Recognizing objects → Extracting text → Composing answer")
+    unified = compose_unified_answer(
+        vision_ok=(vis_status == "ok" and bool(vis_text)),
+        vision_text=vis_text,
+        ocr_status=ocr_status,
+        ocr_text=ocr_text,
+        ocr_conf=ocr_conf,
+        vision_err=vis_err if vis_status not in ("ok", "not_run") else None,
+        ocr_err=ocr_err if ocr_status not in ("ok", "no_text", "not_run") else None,
+        task_type=task_type,
+    )
+    unified.recognized_objects = vis_objs
+    unified.source_metadata = {
+        "task_type": task_type,
+        "frame_hash": fhash,
+        "frame_dimensions": fdims,
+        "frame_stale": False,
+        "vision_engine": vis_engine,
+        "vision_status": vis_status,
+        "ocr_engine": ocr_engine,
+        "ocr_status": ocr_status,
+        "ocr_confidence": ocr_conf,
+        "raw_vision_output": vis_text,
+        "raw_ocr_output": ocr_text,
+        "text_only_fallback_used": False,
+        "latency_s": round(time.monotonic() - t0, 3),
+        "grounding_status": "grounded_unverified" if unified.status in ("ok", "partial") else unified.status,
+    }
+    return unified
+
+
 def _compose_mixed_answer(
     *,
     vision_ok: bool,

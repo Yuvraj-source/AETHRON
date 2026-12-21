@@ -204,6 +204,29 @@ def _run_easyocr(image_path: Path) -> List[OCRTextRegion]:
     return regions
 
 
+def deduplicate_ocr_regions(regions: List[OCRTextRegion]) -> List[OCRTextRegion]:
+    """Deduplicate OCR text regions across multiple orientation passes.
+
+    Normalizes whitespace/case for comparison and keeps the highest-confidence
+    instance of each unique string without modifying its original text.
+    """
+    best: Dict[str, OCRTextRegion] = {}
+    order: List[str] = []
+    for reg in regions:
+        key = " ".join((reg.text or "").lower().split())
+        if not key:
+            continue
+        if key not in best:
+            best[key] = reg
+            order.append(key)
+        else:
+            prev_c = best[key].confidence if best[key].confidence is not None else -1.0
+            curr_c = reg.confidence if reg.confidence is not None else -1.0
+            if curr_c > prev_c:
+                best[key] = reg
+    return [best[k] for k in order]
+
+
 def extract_text_from_image(
     image_path: str | Path,
     *,
@@ -211,6 +234,7 @@ def extract_text_from_image(
     runner: Optional[Callable[[Path], List[OCRTextRegion]]] = None,
     engine_name: Optional[str] = None,
     caps_probe: Optional[Callable[[], Dict[str, Any]]] = None,
+    try_rotated: bool = False,
 ) -> OCRResult:
     """Run local OCR on a validated image file without cloud uploads."""
     from core.vision.inference import validate_image_file

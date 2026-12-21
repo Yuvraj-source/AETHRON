@@ -31,7 +31,7 @@ from core.vision.camera import _discover_windows_camera_names, discover_cameras
 from core.vision.grounding import enforce_visual_evidence_gate
 from core.vision.inference import run_vision_inference
 from core.vision.ocr import extract_text_from_image, is_text_or_label_question
-from core.vision.router import route_and_answer_visual_question
+from core.vision.router import route_and_answer_visual_question, run_unified_perception
 from core.vision.world_bridge import (
     compare_observations,
     sync_observation_to_world_model,
@@ -97,6 +97,7 @@ class CameraSessionController:
         self._last_observation: Any = None
         self._prev_observation: Any = None
         self._last_grounding_meta: Optional[Any] = None
+        self._request_seq = 0
         self.camera_running = False
         self.inferencing = False
         self._selected_model: Optional[str] = None
@@ -313,15 +314,18 @@ class CameraSessionController:
             return False
 
         self.inferencing = True
-        self._emit_status("thinking", "Analyzing image with vision model…")
+        with self._lock:
+            self._request_seq += 1
+            req_id = self._request_seq
+        self._emit_status("thinking", "Analyzing image")
         threading.Thread(
             target=self._inference_worker,
-            args=(png_bytes, q),
+            args=(png_bytes, q, req_id),
             daemon=True,
         ).start()
         return True
 
-    def _inference_worker(self, png_bytes: bytes, question: str) -> None:
+    def _inference_worker(self, png_bytes: bytes, question: str, req_id: int = 0) -> None:
         t0 = time.monotonic()
         tmp_path: Optional[Path] = None
         try:
@@ -355,7 +359,7 @@ class CameraSessionController:
                         p, question=prompt, model=mdl, image_source="webcam", retained=False, delete_after=False
                     )
 
-                routed = route_and_answer_visual_question(
+                unified = run_unified_perception(
                     tmp_path,
                     question,
                     frame_bytes=png_bytes,
@@ -364,22 +368,43 @@ class CameraSessionController:
                     camera_active=self.camera_running,
                     model=chosen_model,
                     vision_fn=_vision_call,
+                    on_stage=lambda label: self._emit_status("thinking", label),
                 )
-                self._emit_result(routed.to_ui_payload())
+                with self._lock:
+                    stale_req = req_id != 0 and req_id != self._request_seq
+                if stale_req:
+                    return
+                sm = unified.source_metadata
+                self._emit_result({
+                    "status": unified.status,
+                    "task_type": sm.get("task_type"),
+                    "model": sm.get("vision_engine") or (f"OCR:{sm.get('ocr_engine')}" if sm.get("ocr_engine") else None),
+                    "description": unified.combined_answer,
+                    "detected_objects": list(unified.recognized_objects),
+                    "limitations": list(unified.uncertainties),
+                    "ocr_text": unified.ocr_text,
+                    "ocr_confidence": unified.ocr_confidence,
+                    "frame_hash": sm.get("frame_hash", ""),
+                    "frame_dimensions": sm.get("frame_dimensions", "unknown"),
+                    "error": None if unified.status in ("ok", "partial", "no_text") else unified.combined_answer,
+                    "latency_seconds": sm.get("latency_s", round(time.monotonic() - t0, 2)),
+                    "retained": False,
+                    "verified": False,
+                })
                 meta = enforce_visual_evidence_gate(
                     camera_available=True,
                     camera_active=self.camera_running,
                     frame_bytes=png_bytes,
                     frame_age_s=0.0,
                     frame_passed_to_inference=True,
-                    inference_provider="ollama" if routed.vision_engine else (routed.ocr_engine or "local"),
-                    inference_model=routed.vision_engine or (f"OCR:{routed.ocr_engine}" if routed.ocr_engine else ""),
-                    inference_ran=(routed.status in ("ok", "partial", "no_text")),
-                    raw_vision_output=routed.vision_text or routed.ocr_text,
-                    final_answer=routed.combined_answer,
+                    inference_provider="ollama" if sm.get("vision_engine") else (sm.get("ocr_engine") or "local"),
+                    inference_model=sm.get("vision_engine") or (f"OCR:{sm.get('ocr_engine')}" if sm.get("ocr_engine") else ""),
+                    inference_ran=(unified.status in ("ok", "partial", "no_text")),
+                    raw_vision_output=sm.get("raw_vision_output") or sm.get("raw_ocr_output") or "",
+                    final_answer=unified.combined_answer,
                     text_only_fallback_used=False,
                     cached_observation_used=False,
-                    inference_error=routed.vision_error or routed.ocr_error or "",
+                    inference_error="" if unified.status in ("ok", "partial", "no_text") else unified.combined_answer,
                 )
                 with self._lock:
                     self._last_grounding_meta = meta
@@ -519,10 +544,7 @@ class CameraVisionPanel(tk.Frame):
         self.question_entry.bind("<Return>", lambda _e: self._on_ask())
 
         self.btn_ask = tk.Button(right, text="Ask AETHRON", bg=p.accent, fg=p.bg_root, bd=0, padx=14, pady=8, cursor="hand2", font=(FONT_FAMILY, 9, "bold"), command=self._on_ask)
-        self.btn_ask.pack(fill="x", padx=16, pady=(0, 6))
-
-        self.btn_ocr = tk.Button(right, text="Read Text / OCR", bg=p.bg_elevated, fg=p.text_primary, bd=0, padx=14, pady=7, cursor="hand2", font=(FONT_FAMILY, 9), command=self._on_ocr)
-        self.btn_ocr.pack(fill="x", padx=16, pady=(0, 6))
+        self.btn_ask.pack(fill="x", padx=16, pady=(0, 8))
 
         wm_row = tk.Frame(right, bg=p.bg_card)
         wm_row.pack(fill="x", padx=16, pady=(0, 10))
@@ -607,15 +629,8 @@ class CameraVisionPanel(tk.Frame):
     def _on_ask(self) -> None:
         q = self.question_entry.get().strip()
         self.btn_ask.configure(state="disabled", text="Analyzing…")
-        self.btn_ocr.configure(state="disabled")
-        self.meta_lbl.configure(text="Status: Running vision inference…")
+        self.meta_lbl.configure(text="Status: Analyzing image…")
         self.cam_ctrl.ask_about_image(q)
-
-    def _on_ocr(self) -> None:
-        self.btn_ask.configure(state="disabled")
-        self.btn_ocr.configure(state="disabled", text="Reading text…")
-        self.meta_lbl.configure(text="Status: Running local OCR…")
-        self.cam_ctrl.read_text_ocr()
 
     def _on_save_world(self) -> None:
         from core.world.world_model import WorldModel
@@ -651,22 +666,21 @@ class CameraVisionPanel(tk.Frame):
 
     def _update_result(self, payload: Dict[str, Any]) -> None:
         self.btn_ask.configure(state="normal", text="Ask AETHRON")
-        self.btn_ocr.configure(state="normal", text="Read Text / OCR")
         status = payload.get("status", "failed")
         model = payload.get("model") or "none"
         lat = payload.get("latency_seconds", 0.0)
         self.meta_lbl.configure(text=f"Status: {status}  ·  Model: {model}  ·  {lat}s  ·  retained=False")
-        if status == "ok":
+        if status in ("ok", "partial", "no_text"):
             lines = [payload.get("description", "")]
             objs = payload.get("detected_objects") or []
             if objs:
                 lines.append("\nObjects: " + ", ".join(objs))
             lims = payload.get("limitations") or []
             if lims:
-                lines.append("\nNote: " + "; ".join(lims))
+                lines.append("\nUncertainty: " + "; ".join(lims))
             self._write_result("\n".join(lines))
         else:
-            self._write_result(f"[{status}] {payload.get('error') or 'Vision inference failed.'}")
+            self._write_result(f"[{status}] {payload.get('error') or payload.get('description') or 'Vision inference failed.'}")
 
     def _write_result(self, text: str) -> None:
         self.result_box.configure(state="normal")
