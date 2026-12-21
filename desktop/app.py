@@ -12,6 +12,7 @@ from tkinter import simpledialog, ttk
 from typing import Any, Dict, List, Optional
 
 from desktop.camera_panel import CameraVisionPanel
+from desktop.intelligence_panel import IntelligencePanel
 from desktop.controller import (
     DesktopController,
     DesktopEvent,
@@ -227,6 +228,7 @@ class AethronDesktopApp:
         for key, icon, caption in (
             ("chat", "◈", "Chat"),
             ("missions", "◎", "Missions"),
+            ("intelligence", "◇", "Intel"),
             ("voice", "◉", "Voice"),
             ("camera", "◫", "Camera"),
             ("settings", "⚙", "Settings"),
@@ -265,6 +267,10 @@ class AethronDesktopApp:
             self.view_host, self.palette, self.controller.orchestrator
         )
         self._views["camera"] = self.camera_panel
+        self.intelligence_panel = IntelligencePanel(
+            self.view_host, self.palette, self.controller.orchestrator
+        )
+        self._views["intelligence"] = self.intelligence_panel
         self._build_settings_view()
         self._select_view("chat")
 
