@@ -233,6 +233,32 @@ class AethronOrchestrator:
         scheduler = ProactiveScheduler(engine)
         return scheduler.trigger(trigger_source, world_model=world_model)
 
+    def run_scientific_investigation(
+        self,
+        question: str,
+        *,
+        candidates,
+        evidence_executor,
+        context_kind: str = "tool",
+        causal_world_model=None,
+        approved: bool = False,
+        limits=None,
+    ):
+        """Execute a bounded scientific investigation lifecycle (Phase 7.5)."""
+        import uuid as _uuid
+        from core.intelligence.scientific_investigation import (
+            InvestigationGoal,
+            ScientificInvestigationLoop,
+        )
+
+        goal = InvestigationGoal(
+            investigation_id=f"inv_{_uuid.uuid4().hex[:8]}",
+            question=question,
+            context_kind=context_kind,
+        )
+        loop = ScientificInvestigationLoop(causal_world_model=causal_world_model, limits=limits)
+        return loop.run(goal, candidates=candidates, evidence_executor=evidence_executor, approved=approved)
+
     def see_and_answer(
         self,
         question: str = "Describe what you see.",

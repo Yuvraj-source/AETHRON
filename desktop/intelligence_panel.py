@@ -293,6 +293,14 @@ class IntelligenceViewController:
             return {"enabled": False, "hypotheses": 0, "supported": 0, "unresolved": 0, "tests": 0}
         return self.causal_store.get_summary()
 
+    def get_investigation_summary(self, results: Optional[List[Any]] = None) -> Dict[str, Any]:
+        items = list(results or [])
+        return {
+            "count": len(items),
+            "resolved": sum(1 for r in items if getattr(r, "resolved", False)),
+            "simulation_only": sum(1 for r in items if getattr(r, "simulated_only", False)),
+        }
+
 
 # ---------------------------------------------------------------------------
 # Tkinter Desktop Panel
