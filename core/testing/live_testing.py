@@ -273,8 +273,14 @@ class LiveTestingSessionManager:
                     OUTCOME_CANCELLED: STATUS_CANCELLED,
                 }
                 final_st = status_map.get(rec.final_outcome, STATUS_FAILED)
+                ver_st = rec.verification_status
+                # Phase 9.2 invariant: goal assessment with no executor attached MUST
+                # NOT be reported as completed_unverified.
+                if "no executor attached" in (rec.summary or "").lower():
+                    final_st = STATUS_BLOCKED
+                    ver_st = "execution_unavailable"
                 # Never report verified unless rec.verified is genuinely True.
-                if final_st == STATUS_COMPLETED_VERIFIED and not rec.verified:
+                elif final_st == STATUS_COMPLETED_VERIFIED and not rec.verified:
                     final_st = STATUS_COMPLETED_UNVERIFIED
                 return LiveTestRecord(
                     record_id=rid,
@@ -282,7 +288,7 @@ class LiveTestingSessionManager:
                     timestamp=_now_iso(),
                     execution_mode=mode,
                     final_status=final_st,
-                    verification_status=rec.verification_status,
+                    verification_status=ver_st,
                     strategy=rec.selected_strategy,
                     model_provider=provider_label,
                     recovery_attempts=rec.recovery_attempts,
@@ -403,6 +409,12 @@ class LiveTestingSessionManager:
         elif st == "completed_unverified":
             final_st = STATUS_COMPLETED_UNVERIFIED
             ver_st = "launched_unverified"
+        elif st == "partial":
+            final_st = STATUS_PARTIALLY_COMPLETED
+            ver_st = "partial"
+        elif st == "blocked_exists":
+            final_st = STATUS_BLOCKED
+            ver_st = "overwrite_blocked"
         else:
             final_st = STATUS_FAILED
             ver_st = st

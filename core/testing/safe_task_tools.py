@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 import webbrowser
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -18,13 +20,63 @@ from urllib.parse import urlparse
 _WIN_PATH_RE = re.compile(r"([A-Za-z]:\\[^\s,;\"'?]+)")
 _URL_RE = re.compile(r"(https?://[^\s,;\"'>)]+)", re.IGNORECASE)
 _EXT_RE = re.compile(r"\b(pdf|txt|md|py|json|csv|png|jpg|jpeg|docx?|xlsx?)\b", re.IGNORECASE)
+_FOLDER_NAME_RE = re.compile(r"\bfolder\s+(?:named|called)\s+[\"']?([A-Za-z0-9_\-.]+)[\"']?", re.IGNORECASE)
+
+_DOCX_CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    '<Override PartName="/word/document.xml" '
+    'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    '</Types>'
+)
+_DOCX_RELS = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" '
+    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+    'Target="word/document.xml"/>'
+    '</Relationships>'
+)
+_DOCX_DOC = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:body><w:p/><w:sectPr/></w:body></w:document>'
+)
+
+
+def create_valid_blank_docx(path: Path) -> None:
+    """Write a minimal valid OOXML blank Word (.docx) container using stdlib zipfile."""
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", _DOCX_CONTENT_TYPES)
+        zf.writestr("_rels/.rels", _DOCX_RELS)
+        zf.writestr("word/document.xml", _DOCX_DOC)
+
+
+def verify_docx_container(path: Path) -> bool:
+    """Independently verify that ``path`` is a readable, valid OOXML .docx container."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = set(zf.namelist())
+            if "[Content_Types].xml" not in names or "word/document.xml" not in names:
+                return False
+            ET.fromstring(zf.read("[Content_Types].xml"))
+            ET.fromstring(zf.read("word/document.xml"))
+        return True
+    except Exception:
+        return False
 
 
 @dataclass
 class ParsedLocalAction:
-    kind: str  # list_dir | find_files | open_browser | none
+    kind: str  # list_dir | find_files | open_browser | create_folder_and_docx | none
     target: str = ""
     extension: str = ""
+    folder_name: str = ""
+    filename: str = ""
     filenames_only: bool = False
     requires_approval: bool = True
     scope_summary: str = ""
@@ -48,6 +100,26 @@ def parse_local_task(task_description: str) -> ParsedLocalAction:
                 target=url,
                 requires_approval=True,
                 scope_summary=f"Open default web browser to {url} (no background scraping).",
+            )
+
+    # 1b. Create folder + blank Word document on Desktop (or explicit path).
+    if "create" in low and "folder" in low and ("word" in low or "docx" in low):
+        m_p = _WIN_PATH_RE.search(text)
+        base_dir = m_p.group(1).rstrip(".") if m_p else (str(Path.home() / "Desktop") if "desktop" in low else "")
+        m_fn = _FOLDER_NAME_RE.search(text)
+        folder_name = m_fn.group(1) if m_fn else "NewFolder"
+        if base_dir:
+            doc_name = "AETHRON_Blank.docx"
+            return ParsedLocalAction(
+                kind="create_folder_and_docx",
+                target=base_dir,
+                folder_name=folder_name,
+                filename=doc_name,
+                requires_approval=True,
+                scope_summary=(
+                    f"Create folder '{folder_name}' inside {base_dir} and add blank Word file "
+                    f"'{doc_name}' (no overwrite of existing files; Microsoft Word is NOT launched)."
+                ),
             )
 
     # 2. Identify target directory (explicit Windows path or Downloads folder).
@@ -119,6 +191,55 @@ def execute_parsed_local_action(
             "verified": False,
             "tool": "browser_open",
             "output": f"Default web browser launch requested for {action.target}. Page load is NOT independently verified.",
+        }
+
+    if action.kind == "create_folder_and_docx":
+        base = Path(action.target)
+        if not base.exists() or not base.is_dir():
+            return {"status": "failed", "verified": False, "tool": "filesystem_docx", "error": f"Base directory not found: {base}"}
+        folder_path = base / action.folder_name
+        doc_path = folder_path / action.filename
+        if doc_path.exists():
+            return {
+                "status": "blocked_exists",
+                "verified": False,
+                "tool": "filesystem_docx",
+                "error": f"Refused to overwrite existing file: {doc_path.resolve()}",
+            }
+        existed = folder_path.exists()
+        try:
+            folder_path.mkdir(parents=False, exist_ok=True)
+        except Exception as exc:
+            return {"status": "failed", "verified": False, "tool": "filesystem_docx", "error": f"Failed to create folder '{folder_path}': {exc}"}
+        try:
+            create_valid_blank_docx(doc_path)
+        except Exception as exc:
+            return {
+                "status": "partial",
+                "verified": False,
+                "tool": "filesystem_docx",
+                "output": f"Folder ready at {folder_path.resolve()}, but failed to create '{action.filename}': {exc}",
+                "error": str(exc),
+            }
+        folder_ok = folder_path.is_dir()
+        doc_ok = verify_docx_container(doc_path)
+        if folder_ok and doc_ok:
+            note = " (folder already existed; preserved)" if existed else ""
+            return {
+                "status": "completed_verified",
+                "verified": True,
+                "tool": "filesystem_docx",
+                "output_path": str(doc_path.resolve()),
+                "output": (
+                    f"Created folder '{folder_path.resolve()}'{note} and valid blank Word document "
+                    f"'{doc_path.resolve()}' (OOXML container independently verified; Microsoft Word was NOT launched)."
+                ),
+            }
+        return {
+            "status": "partial" if folder_ok else "failed",
+            "verified": False,
+            "tool": "filesystem_docx",
+            "error": "Post-creation verification failed for folder or DOCX container.",
         }
 
     folder = Path(action.target)
