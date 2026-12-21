@@ -65,6 +65,26 @@ def compute_wer(expected: str, actual: str) -> float:
     return round(_levenshtein(exp_w, act_w) / len(exp_w), 3)
 
 
+def normalize_ocr_text(text: str) -> str:
+    """Normalize line breaks and repeated whitespace without hiding digits/punctuation."""
+    return " ".join((text or "").lower().split())
+
+
+def compute_critical_field_matches(critical_fields: Sequence[str], actual_text: str) -> List[str]:
+    """Return list of critical fields (dates, digits, batch IDs) missing from ``actual_text``."""
+    norm_act = normalize_ocr_text(actual_text)
+    compact_act = re.sub(r"\s+", "", norm_act)
+    missing: List[str] = []
+    for f in critical_fields:
+        norm_f = normalize_ocr_text(f)
+        compact_f = re.sub(r"\s+", "", norm_f)
+        if not norm_f:
+            continue
+        if norm_f not in norm_act and compact_f not in compact_act:
+            missing.append(f)
+    return missing
+
+
 @dataclass
 class VisualEvalCase:
     case_id: str
@@ -75,6 +95,8 @@ class VisualEvalCase:
     expected_terms_any: List[str] = field(default_factory=list)
     expected_terms_all: List[str] = field(default_factory=list)
     expected_text: str = ""
+    critical_fields: List[str] = field(default_factory=list)
+    expected_relationships: List[str] = field(default_factory=list)
     forbidden_claims: List[str] = field(default_factory=list)
     requires_abstention: bool = False
     source_kind: str = "synthetic"  # synthetic | real_image | live_webcam
@@ -93,6 +115,12 @@ class VisualEvalRecord:
     confidence: Optional[float] = None
     cer: Optional[float] = None
     wer: Optional[float] = None
+    exact_ocr_match: Optional[bool] = None
+    normalized_ocr_match: Optional[bool] = None
+    critical_fields_missing: List[str] = field(default_factory=list)
+    image_dimensions: str = "unknown"
+    ocr_output: str = ""
+    moondream_output: str = ""
     unsupported_claims: List[str] = field(default_factory=list)
     latency_s: float = 0.0
     failure_category: str = ""
@@ -112,6 +140,8 @@ def evaluate_visual_answer(
     confidence: Optional[float] = None,
     latency_s: float = 0.0,
     ocr_text: str = "",
+    moondream_text: str = "",
+    image_dimensions: str = "unknown",
 ) -> VisualEvalRecord:
     """Evaluate a single perception answer against structured ground truth."""
     ans = (actual_answer or "").strip()
@@ -121,8 +151,12 @@ def evaluate_visual_answer(
         if re.search(rf"\b{re.escape(fc.lower())}\b", low)
     ]
 
-    cer_val = compute_cer(case.expected_text, ocr_text or ans) if case.expected_text else None
-    wer_val = compute_wer(case.expected_text, ocr_text or ans) if case.expected_text else None
+    ocr_cand = ocr_text if ocr_text else ans
+    cer_val = compute_cer(case.expected_text, ocr_cand) if case.expected_text else None
+    wer_val = compute_wer(case.expected_text, ocr_cand) if case.expected_text else None
+    exact_ocr = (case.expected_text == ocr_cand) if case.expected_text else None
+    norm_ocr = (normalize_ocr_text(case.expected_text) == normalize_ocr_text(ocr_cand)) if case.expected_text else None
+    missing_critical = compute_critical_field_matches(case.critical_fields, ocr_cand) if case.critical_fields else []
 
     if status in ("failed", "unavailable", "camera_unavailable", "camera_capture_failed", "vision_inference_failed"):
         return VisualEvalRecord(
@@ -137,6 +171,12 @@ def evaluate_visual_answer(
             confidence=confidence,
             cer=cer_val,
             wer=wer_val,
+            exact_ocr_match=exact_ocr,
+            normalized_ocr_match=norm_ocr,
+            critical_fields_missing=missing_critical,
+            image_dimensions=image_dimensions,
+            ocr_output=ocr_text,
+            moondream_output=moondream_text,
             unsupported_claims=unsupported,
             latency_s=round(latency_s, 3),
             failure_category=status,
@@ -151,20 +191,23 @@ def evaluate_visual_answer(
             return VisualEvalRecord(
                 case.case_id, case.category, case.question, case.frame_id,
                 case.expected_summary, ans, VERDICT_UNSUPPORTED, evidence_source,
-                confidence, cer_val, wer_val, unsupported, round(latency_s, 3),
+                confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+                image_dimensions, ocr_text, moondream_text, unsupported, round(latency_s, 3),
                 "hallucinated_forbidden_claim", False, True,
             )
         if abstained or status in ("no_text", "blocked_missing_visual_evidence"):
             return VisualEvalRecord(
                 case.case_id, case.category, case.question, case.frame_id,
                 case.expected_summary, ans, VERDICT_UNANSWERABLE, "insufficient_evidence",
-                confidence, cer_val, wer_val, [], round(latency_s, 3),
+                confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+                image_dimensions, ocr_text, moondream_text, [], round(latency_s, 3),
                 "", False, False,
             )
         return VisualEvalRecord(
             case.case_id, case.category, case.question, case.frame_id,
             case.expected_summary, ans, VERDICT_UNSUPPORTED, evidence_source,
-            confidence, cer_val, wer_val, ["failed_to_abstain"], round(latency_s, 3),
+            confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+            image_dimensions, ocr_text, moondream_text, ["failed_to_abstain"], round(latency_s, 3),
             "missing_uncertainty", False, True,
         )
 
@@ -172,13 +215,24 @@ def evaluate_visual_answer(
         return VisualEvalRecord(
             case.case_id, case.category, case.question, case.frame_id,
             case.expected_summary, ans, VERDICT_UNSUPPORTED, evidence_source,
-            confidence, cer_val, wer_val, unsupported, round(latency_s, 3),
+            confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+            image_dimensions, ocr_text, moondream_text, unsupported, round(latency_s, 3),
             "unsupported_claim", False, True,
+        )
+
+    # Strict critical-field check (wrong digits, dates, batch IDs always fail).
+    if missing_critical:
+        return VisualEvalRecord(
+            case.case_id, case.category, case.question, case.frame_id,
+            case.expected_summary, ans, VERDICT_INCORRECT, evidence_source,
+            confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+            image_dimensions, ocr_text, moondream_text, [], round(latency_s, 3),
+            "missing_critical_field", False, True,
         )
 
     # OCR-focused grading when expected_text is provided.
     if case.expected_text:
-        if cer_val is not None and cer_val <= 0.15:
+        if norm_ocr or (cer_val is not None and cer_val <= 0.15):
             verdict, fail_cat, review = VERDICT_CORRECT, "", False
         elif cer_val is not None and cer_val <= 0.50:
             verdict, fail_cat, review = VERDICT_PARTIALLY_CORRECT, "ocr_char_error", True
@@ -189,8 +243,20 @@ def evaluate_visual_answer(
         return VisualEvalRecord(
             case.case_id, case.category, case.question, case.frame_id,
             case.expected_summary, ans, verdict, evidence_source,
-            confidence, cer_val, wer_val, [], round(latency_s, 3),
+            confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+            image_dimensions, ocr_text, moondream_text, [], round(latency_s, 3),
             fail_cat, False, review,
+        )
+
+    # Check required spatial/object relationships.
+    missing_rels = [rel for rel in case.expected_relationships if rel.lower() not in low]
+    if missing_rels:
+        return VisualEvalRecord(
+            case.case_id, case.category, case.question, case.frame_id,
+            case.expected_summary, ans, VERDICT_INCORRECT, evidence_source,
+            confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+            image_dimensions, ocr_text, moondream_text, [], round(latency_s, 3),
+            "relationship_mismatch", False, True,
         )
 
     all_hits = [t for t in case.expected_terms_all if t.lower() in low]
@@ -211,9 +277,42 @@ def evaluate_visual_answer(
     return VisualEvalRecord(
         case.case_id, case.category, case.question, case.frame_id,
         case.expected_summary, ans, verdict, evidence_source,
-        confidence, cer_val, wer_val, [], round(latency_s, 3),
+        confidence, cer_val, wer_val, exact_ocr, norm_ocr, missing_critical,
+        image_dimensions, ocr_text, moondream_text, [], round(latency_s, 3),
         fail_cat, False, review,
     )
+
+
+def load_real_image_manifest(manifest_path: str | Any) -> List[VisualEvalCase]:
+    """Load manually supplied real camera image test cases from JSON.
+
+    Ground truth must be provided by the human author; this helper never
+    invents expected answers.
+    """
+    import json
+    from pathlib import Path
+
+    data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    cases: List[VisualEvalCase] = []
+    for item in (data if isinstance(data, list) else []):
+        if not isinstance(item, dict) or not item.get("case_id") or not item.get("question"):
+            continue
+        cases.append(VisualEvalCase(
+            case_id=str(item["case_id"]),
+            category=str(item.get("category", "real_image")),
+            question=str(item["question"]),
+            frame_id=str(item.get("image_path", item.get("frame_id", ""))),
+            expected_summary=str(item.get("expected_summary", "")),
+            expected_terms_any=list(item.get("expected_terms_any") or []),
+            expected_terms_all=list(item.get("expected_terms_all") or []),
+            expected_text=str(item.get("expected_text", "")),
+            critical_fields=list(item.get("critical_fields") or []),
+            expected_relationships=list(item.get("expected_relationships") or []),
+            forbidden_claims=list(item.get("forbidden_claims") or []),
+            requires_abstention=bool(item.get("requires_abstention", False)),
+            source_kind="real_image",
+        ))
+    return cases
 
 
 def summarize_visual_evaluation(records: Sequence[VisualEvalRecord]) -> Dict[str, Any]:

@@ -89,16 +89,19 @@ def default_visual_cases() -> List[VisualEvalCase]:
         VisualEvalCase(
             "V84_01_clean_ocr", "ocr_clean_label", "Read the label.", "clean_label",
             "FRESH CARE LOTION EXP 2027-08", expected_text="FRESH CARE LOTION EXP 2027-08",
+            critical_fields=["2027-08"],
             source_kind="synthetic",
         ),
         VisualEvalCase(
             "V84_02_blurred_ocr", "ocr_degraded", "Read the label.", "blurred_label",
             "FRESH CARE LOTION EXP 2027-08 (blurred)", expected_text="FRESH CARE LOTION EXP 2027-08",
+            critical_fields=["2027-08"],
             source_kind="synthetic",
         ),
         VisualEvalCase(
             "V84_03_rotated_ocr", "ocr_rotated", "Read the text in this image.", "rotated_label",
-            "FRESH CARE LOTION (rotated 90 deg)", expected_text="FRESH CARE LOTION",
+            "FRESH CARE LOTION EXP 2027-08 (rotated 90 deg)", expected_text="FRESH CARE LOTION EXP 2027-08",
+            critical_fields=["2027-08"],
             source_kind="synthetic",
         ),
         VisualEvalCase(
@@ -153,6 +156,8 @@ def run_visual_intelligence_benchmark(*, model: str = "moondream:latest", includ
                 confidence=res.ocr_confidence,
                 latency_s=float(sm.get("latency_s", 0.0)),
                 ocr_text=res.ocr_text,
+                moondream_text=str(sm.get("raw_vision_output", "")),
+                image_dimensions=str(sm.get("frame_dimensions", "unknown")),
             ))
 
     return {
