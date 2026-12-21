@@ -158,6 +158,37 @@ class AethronOrchestrator:
             user_goal, parallel=parallel, skill_task=skill_task, simulate=simulate
         )
 
+    def run_cognitive_loop(
+        self,
+        user_goal: str,
+        *,
+        world_model=None,
+        capabilities=None,
+        use_shadow_world: bool = False,
+        use_agent_coordinator: bool = False,
+        permission_granted: bool = False,
+        **kwargs,
+    ):
+        """Execute a bounded, inspectable integrated cognitive cycle (Phase 5.5)."""
+        from core.intelligence.cognitive_loop import IntegratedCognitiveLoop
+
+        coordinator = self.get_agent_coordinator(world_model=world_model) if use_agent_coordinator else None
+        loop = IntegratedCognitiveLoop(
+            world_model=world_model,
+            safety=self.safety,
+            agent_coordinator=coordinator,
+            verifier=self.verifier,
+            outcome_learner=self.outcome_learner,
+            capabilities=capabilities,
+        )
+        return loop.run(
+            user_goal,
+            use_shadow_world=use_shadow_world,
+            use_agent_coordinator=use_agent_coordinator,
+            permission_granted=permission_granted,
+            **kwargs,
+        )
+
     def see_and_answer(
         self,
         question: str = "Describe what you see.",
