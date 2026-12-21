@@ -158,6 +158,27 @@ class AethronOrchestrator:
             user_goal, parallel=parallel, skill_task=skill_task, simulate=simulate
         )
 
+    def see_and_answer(
+        self,
+        question: str = "Describe what you see.",
+        *,
+        image_path=None,
+        explicit_camera_permission: bool = False,
+        model=None,
+        world_model=None,
+    ):
+        """Analyze an image file or authorized webcam frame via the vision layer."""
+        from core.vision.inference import capture_and_analyze, run_vision_inference
+
+        if image_path is not None:
+            return run_vision_inference(image_path, question=question, model=model)
+        return capture_and_analyze(
+            question=question,
+            explicit_permission=explicit_camera_permission,
+            model=model,
+            world_model=world_model,
+        )
+
     # -- provider resolution ---------------------------------------------
 
     def _resolve_provider(self) -> AIProvider:
