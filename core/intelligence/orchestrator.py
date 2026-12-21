@@ -15,6 +15,12 @@ import re
 from typing import List, Optional
 
 from core.intelligence.clarification import ClarificationHandler
+from core.intelligence.cognitive import (
+    CognitiveDecision,
+    ProviderRouter,
+    ResultEvaluator,
+    assess_task,
+)
 from core.intelligence.context import ContextAssembler
 from core.intelligence.conversation_state import ConversationState
 from core.intelligence.identity import (
@@ -65,12 +71,17 @@ class AethronOrchestrator:
         mission_engine: Optional[MissionEngine] = None,
         skill_registry: Optional[SkillRegistry] = None,
         mission_executor: Optional[MissionExecutor] = None,
+        provider_router: Optional[ProviderRouter] = None,
+        evaluator: Optional[ResultEvaluator] = None,
     ) -> None:
         self.provider = provider
         self.identity = identity or DEFAULT_IDENTITY
         self.safety = safety or DEFAULT_SAFETY_POLICY
         self.context = ContextAssembler(identity=self.identity, memory_store=memory_store)
         self.conversation = ConversationState()
+        self.provider_router = provider_router or ProviderRouter()
+        self.evaluator = evaluator or ResultEvaluator()
+        self.last_decision: Optional[CognitiveDecision] = None
         self._intent_classifier = IntentClassifier()
         self._reference_resolver = ReferenceResolver(self.conversation)
         self._clarification_handler = ClarificationHandler(safety=self.safety)
@@ -273,17 +284,51 @@ class AethronOrchestrator:
         # Detect known project context from stored memories when available.
         detected_project = self._detect_active_project(user_message)
 
+        # Phase 3.8 Cognitive Control assessment & capability-aware routing.
+        assessment = assess_task(
+            user_message, intent, has_project_match=(detected_project is not None)
+        )
+        routing = self.provider_router.select_provider(assessment, primary=provider)
+        active_provider = routing.provider or provider
+
+        memory_limit = 7 if assessment.needs_memory else 0
+        mem_budget = self.context.memory_char_budget
+
         # Assemble context: identity (system prompt), summaries, memories,
         # recent conversation history, and resolved reference context.
         messages = self.context.assemble(
-            user_message, extra_context=extra_context, project=detected_project
+            user_message,
+            memory_limit=memory_limit,
+            extra_context=extra_context,
+            project=detected_project if assessment.needs_project_context else None,
+            memory_char_budget=mem_budget,
         )
 
         try:
-            ai_response = provider.chat(messages)
+            ai_response = active_provider.chat(messages)
         except ProviderUnavailableError as error:
+            evaluation = self.evaluator.evaluate(
+                assessment, "", provider_failed=True
+            )
+            self.last_decision = CognitiveDecision(
+                assessment=assessment,
+                routing=routing,
+                evaluation=evaluation,
+                memory_char_budget=mem_budget,
+                detected_project=detected_project,
+            )
             return f"I cannot connect to my intelligence engine: {error}"
         except ProviderError as error:
+            evaluation = self.evaluator.evaluate(
+                assessment, "", provider_failed=True
+            )
+            self.last_decision = CognitiveDecision(
+                assessment=assessment,
+                routing=routing,
+                evaluation=evaluation,
+                memory_char_budget=mem_budget,
+                detected_project=detected_project,
+            )
             return f"I encountered a problem with my intelligence engine: {error}"
         except Exception as error:  # pragma: no cover - defensive
             return f"I encountered a problem processing that request: {error}"
@@ -291,6 +336,17 @@ class AethronOrchestrator:
         content = (ai_response.content or "").strip()
         if not content:
             return "I couldn't formulate a response. Please ask me again."
+
+        evaluation = self.evaluator.evaluate(
+            assessment, content, provider_failed=False, verified_by_tool=False
+        )
+        self.last_decision = CognitiveDecision(
+            assessment=assessment,
+            routing=routing,
+            evaluation=evaluation,
+            memory_char_budget=mem_budget,
+            detected_project=detected_project,
+        )
 
         # Persist the interaction in AETHRON's own memory (not the provider's).
         self._record_interaction(user_message, content)
