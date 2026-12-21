@@ -480,6 +480,7 @@ class AgentCoordinator:
         *,
         parallel: bool = False,
         skill_task: Optional[AgentTask] = None,
+        simulate: bool = False,
     ) -> CoordinationOutcome:
         """Interpret ``user_goal`` into a :class:`GoalSpec` and run specialist tasks.
 
@@ -525,6 +526,30 @@ class AgentCoordinator:
                     skill_task.depends_on = [*skill_task.depends_on, "plan_1"]
                 tasks.append(skill_task)
 
+        sim_note = ""
+        if simulate and tasks:
+            try:
+                from core.world.shadow_world import ShadowWorld, SimulatedAction, SimulatedPlan
+
+                sw = ShadowWorld.from_world_model(
+                    self.world_model,
+                    safety=self.safety,
+                    registered_skills=set(avail) if avail else None,
+                )
+                sim_actions = [
+                    SimulatedAction(
+                        action_id=t.task_id,
+                        skill_name=t.skill_name or "system_status",
+                        description=t.objective,
+                        reversible=(t.skill_name not in self.safety.DESTRUCTIVE_ACTIONS),
+                    )
+                    for t in tasks
+                ]
+                sim_rep = sw.compare_plans([SimulatedPlan("primary", "Primary Plan", sim_actions)])
+                sim_note = f" | sim={'feasible' if sim_rep.selected_plan_id else 'blocked'}"
+            except Exception:
+                sim_note = " | sim=unavailable"
+
         handlers: Dict[AgentRole, Callable[[AgentTask], AgentResult]] = {
             AgentRole.RESEARCHER: self._exec_researcher,
             AgentRole.PLANNER: self._exec_planner,
@@ -554,7 +579,7 @@ class AgentCoordinator:
 
         return CoordinationOutcome(
             status=final_status,
-            summary=f"{outcome.summary} | reviewer={review_res.status}",
+            summary=f"{outcome.summary}{sim_note} | reviewer={review_res.status}",
             verified=verified_final,
             results=all_results,
             conflicts=outcome.conflicts,

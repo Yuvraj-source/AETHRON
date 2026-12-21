@@ -152,10 +152,10 @@ class AethronOrchestrator:
             world_model=world_model,
         )
 
-    def coordinate_goal(self, user_goal: str, *, parallel: bool = False, skill_task=None, world_model=None):
+    def coordinate_goal(self, user_goal: str, *, parallel: bool = False, skill_task=None, world_model=None, simulate: bool = False):
         """Delegate a complex goal through Master AETHRON's specialist coordinator."""
         return self.get_agent_coordinator(world_model=world_model).coordinate_goal(
-            user_goal, parallel=parallel, skill_task=skill_task
+            user_goal, parallel=parallel, skill_task=skill_task, simulate=simulate
         )
 
     # -- provider resolution ---------------------------------------------
