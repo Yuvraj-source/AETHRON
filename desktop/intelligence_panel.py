@@ -14,14 +14,23 @@ from typing import Any, Dict, List, Optional
 from core.intelligence.daily_intelligence import (
     GOAL_ABANDONED,
     GOAL_ACTIVE,
+    GOAL_BLOCKED,
     GOAL_CANCELLED,
     GOAL_COMPLETED,
     GOAL_PAUSED,
+    GOAL_WAITING,
     PersistentGoalStore,
     ProactiveEngine,
     ProactiveScheduler,
 )
 from core.intelligence.operational import OperationalSelfAssessment, probe_operational_capabilities
+from desktop.controller import (
+    STORE_CONFIGURED_EMPTY,
+    STORE_LOAD_FAILED,
+    STORE_NOT_CONFIGURED,
+    STORE_POPULATED,
+    STORE_UNAVAILABLE,
+)
 from desktop.theme import ThemePalette
 
 FONT_FAMILY = "Segoe UI"
@@ -52,14 +61,54 @@ class IntelligenceViewController:
         orchestrator: Optional[Any] = None,
         goal_store: Optional[PersistentGoalStore] = None,
         world_model: Optional[Any] = None,
+        proactive_scheduler: Optional[ProactiveScheduler] = None,
+        store_status: Optional[str] = None,
+        store_error: str = "",
     ) -> None:
         self.orchestrator = orchestrator
         self.goal_store = goal_store
         self.world_model = world_model
         self._busy = False
         self._engine: Optional[ProactiveEngine] = None
+        self.proactive_scheduler: Optional[ProactiveScheduler] = proactive_scheduler
+        self.store_error = store_error
         if self.goal_store is not None:
-            self._engine = ProactiveEngine(self.goal_store)
+            self._engine = (
+                proactive_scheduler.engine
+                if proactive_scheduler is not None
+                else ProactiveEngine(self.goal_store)
+            )
+            if self.proactive_scheduler is None:
+                self.proactive_scheduler = ProactiveScheduler(self._engine)
+            self.store_status = store_status or self._compute_store_status()
+        else:
+            self.store_status = store_status or STORE_NOT_CONFIGURED
+
+    def _compute_store_status(self) -> str:
+        if self.goal_store is None:
+            return self.store_status if self.store_status in (STORE_UNAVAILABLE, STORE_LOAD_FAILED) else STORE_NOT_CONFIGURED
+        try:
+            return STORE_POPULATED if self.goal_store.list_goals() else STORE_CONFIGURED_EMPTY
+        except (OSError, PermissionError) as exc:
+            self.store_error = str(exc)
+            return STORE_UNAVAILABLE
+        except Exception as exc:
+            self.store_error = str(exc)
+            return STORE_LOAD_FAILED
+
+    def shutdown(self) -> None:
+        if self.proactive_scheduler is not None:
+            try:
+                self.proactive_scheduler.stop()
+            except Exception:
+                pass
+
+    def allowed_actions_for_goal(self, status: str) -> List[str]:
+        if status == GOAL_ACTIVE:
+            return ["pause", "complete", "cancel", "abandon"]
+        if status in (GOAL_PAUSED, GOAL_WAITING, GOAL_BLOCKED):
+            return ["resume", "complete", "cancel", "abandon"]
+        return []
 
     def _get_engine(self) -> Optional[ProactiveEngine]:
         if self.goal_store is None:
@@ -70,9 +119,18 @@ class IntelligenceViewController:
 
     def get_briefing_data(self) -> Dict[str, Any]:
         if self.goal_store is None:
+            state = self.store_status
+            if state == STORE_UNAVAILABLE:
+                msg = f"Goal store unavailable: {self.store_error or 'access denied or missing'}."
+            elif state == STORE_LOAD_FAILED:
+                msg = f"Goal store failed to load: {self.store_error or 'corrupt or incompatible database'}."
+            else:
+                msg = "No persistent goal store configured. Empty state — zero fabricated goals or deadlines."
             return {
-                "empty": True,
-                "text": "No persistent goal store configured. Empty state — zero fabricated goals or deadlines.",
+                "empty": (state == STORE_NOT_CONFIGURED),
+                "store_status": state,
+                "error": self.store_error,
+                "text": msg,
                 "active_goals": [],
                 "pending_tasks": [],
                 "blocked_or_overdue": [],
@@ -81,6 +139,7 @@ class IntelligenceViewController:
                 "unresolved_questions": [],
                 "resumable_goals": [],
             }
+        self.store_status = self._compute_store_status()
         if self.orchestrator is not None and hasattr(self.orchestrator, "get_daily_briefing"):
             brief = self.orchestrator.get_daily_briefing(self.goal_store, world_model=self.world_model)
         else:
@@ -215,6 +274,9 @@ class IntelligencePanel(tk.Frame):
         orchestrator: Optional[Any] = None,
         goal_store: Optional[PersistentGoalStore] = None,
         world_model: Optional[Any] = None,
+        proactive_scheduler: Optional[ProactiveScheduler] = None,
+        store_status: Optional[str] = None,
+        store_error: str = "",
     ) -> None:
         super().__init__(parent, bg=palette.bg_root)
         self.palette = palette
@@ -222,9 +284,16 @@ class IntelligencePanel(tk.Frame):
             orchestrator=orchestrator,
             goal_store=goal_store,
             world_model=world_model,
+            proactive_scheduler=proactive_scheduler,
+            store_status=store_status,
+            store_error=store_error,
         )
+        self._last_candidates: List[Dict[str, Any]] = []
         self._build_ui()
         self.refresh_all()
+
+    def shutdown(self) -> None:
+        self.ctrl.shutdown()
 
     def _build_ui(self) -> None:
         p = self.palette
@@ -234,6 +303,11 @@ class IntelligencePanel(tk.Frame):
             header, text="INTELLIGENCE & GOALS",
             font=(FONT_FAMILY, 13, "bold"), fg=p.text_primary, bg=p.bg_root,
         ).pack(side="left")
+        self.store_badge = tk.Label(
+            header, text="STORE: --",
+            font=(FONT_FAMILY, 9), fg=p.text_muted, bg=p.bg_root,
+        )
+        self.store_badge.pack(side="left", padx=12)
         tk.Button(
             header, text="Refresh", command=self.refresh_all,
             bg=p.bg_elevated, fg=p.accent, relief="flat", padx=12, pady=4,
@@ -244,6 +318,11 @@ class IntelligencePanel(tk.Frame):
             bg=p.bg_elevated, fg=p.text_primary, relief="flat", padx=12, pady=4,
             cursor="hand2",
         ).pack(side="right", padx=4)
+        self.feedback_label = tk.Label(
+            self, text="", font=(FONT_FAMILY, 9), fg=p.status_ready,
+            bg=p.bg_root, anchor="w",
+        )
+        self.feedback_label.pack(fill="x", padx=24, pady=(0, 4))
 
         body = tk.Frame(self, bg=p.bg_root)
         body.pack(fill="both", expand=True, padx=22, pady=(0, 16))
@@ -253,9 +332,118 @@ class IntelligencePanel(tk.Frame):
         body.rowconfigure(1, weight=1)
 
         self.briefing_text = self._make_card(body, "DAILY BRIEFING & CONTINUITY", 0, 0)
-        self.proactive_text = self._make_card(body, "PROACTIVE SUGGESTIONS (NOT EXECUTED)", 0, 1)
-        self.goals_text = self._make_card(body, "PERSISTENT GOALS & CHECKPOINTS", 1, 0)
+        self.proactive_frame = self._make_scroll_card(body, "PROACTIVE SUGGESTIONS (NOT EXECUTED)", 0, 1)
+        self.goals_frame = self._make_scroll_card(body, "PERSISTENT GOALS & CHECKPOINTS", 1, 0)
         self.status_text = self._make_card(body, "OPERATIONAL STATUS & ROUTINES", 1, 1)
+
+    def _make_scroll_card(self, parent: tk.Frame, title: str, row: int, col: int) -> tk.Frame:
+        p = self.palette
+        card = tk.Frame(parent, bg=p.bg_card, highlightbackground=p.border, highlightthickness=1)
+        card.grid(row=row, column=col, sticky="nsew", padx=6, pady=6)
+        tk.Label(
+            card, text=title, font=(FONT_FAMILY, 9, "bold"),
+            fg=p.silver, bg=p.bg_card, anchor="w",
+        ).pack(fill="x", padx=12, pady=(10, 4))
+        inner = tk.Frame(card, bg=p.bg_card)
+        inner.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        return inner
+
+    def _set_feedback(self, msg: str, *, is_error: bool = False) -> None:
+        try:
+            self.feedback_label.config(
+                text=msg,
+                fg=self.palette.status_error if is_error else self.palette.status_ready,
+            )
+        except (RuntimeError, tk.TclError):
+            pass
+
+    def _clear_frame(self, frame: tk.Frame) -> None:
+        for child in frame.winfo_children():
+            child.destroy()
+
+    def _render_goals(self) -> None:
+        p = self.palette
+        self._clear_frame(self.goals_frame)
+        if self.ctrl.goal_store is None:
+            tk.Label(
+                self.goals_frame,
+                text=f"Store {self.ctrl.store_status}: {self.ctrl.store_error or 'not configured.'}",
+                fg=p.text_muted, bg=p.bg_card, anchor="w", justify="left",
+            ).pack(fill="x", pady=2)
+            return
+        try:
+            goals = self.ctrl.goal_store.list_goals()
+        except Exception as exc:
+            tk.Label(
+                self.goals_frame, text=f"Failed to load goals: {exc}",
+                fg=p.status_error, bg=p.bg_card, anchor="w",
+            ).pack(fill="x", pady=2)
+            return
+        if not goals:
+            tk.Label(
+                self.goals_frame, text="Store configured (empty) — no stored goals yet.",
+                fg=p.text_muted, bg=p.bg_card, anchor="w",
+            ).pack(fill="x", pady=2)
+            return
+        for g in goals[:8]:
+            row = tk.Frame(self.goals_frame, bg=p.bg_elevated, pady=4, padx=6)
+            row.pack(fill="x", pady=2)
+            lbl = f"[{g.status.upper()}] P{g.priority} {g.title}"
+            if g.requires_approval:
+                lbl += " [APPROVAL]"
+            tk.Label(row, text=lbl, fg=p.text_primary, bg=p.bg_elevated, font=(FONT_FAMILY, 9), anchor="w").pack(side="left", fill="x", expand=True)
+            for act in self.ctrl.allowed_actions_for_goal(g.status)[:3]:
+                tk.Button(
+                    row, text=act.title(),
+                    command=lambda gid=g.goal_id, a=act: self._on_goal_action(gid, a),
+                    bg=p.bg_card, fg=p.accent, relief="flat", padx=6, pady=1,
+                    font=(FONT_FAMILY, 8), cursor="hand2",
+                ).pack(side="right", padx=2)
+
+    def _on_goal_action(self, goal_id: str, action: str) -> None:
+        res = self.ctrl.perform_goal_action(goal_id, action)
+        if res.get("ok"):
+            self._set_feedback(f"Goal updated: {res.get('state_label', action.upper())}")
+        else:
+            self._set_feedback(res.get("error", "Action rejected."), is_error=True)
+        self.refresh_all()
+
+    def _render_suggestions(self, candidates: List[Dict[str, Any]], error: str = "") -> None:
+        p = self.palette
+        self._clear_frame(self.proactive_frame)
+        if error:
+            tk.Label(self.proactive_frame, text=f"Unavailable: {error}", fg=p.status_error, bg=p.bg_card, anchor="w").pack(fill="x")
+            return
+        if not candidates:
+            tk.Label(self.proactive_frame, text="No proactive suggestions right now.", fg=p.text_muted, bg=p.bg_card, anchor="w").pack(fill="x")
+            return
+        for c in candidates[:6]:
+            row = tk.Frame(self.proactive_frame, bg=p.bg_elevated, pady=4, padx=6)
+            row.pack(fill="x", pady=2)
+            tk.Label(
+                row,
+                text=f"[L{c['action_level']}] {c['title']} ({c['score']})",
+                fg=p.text_primary, bg=p.bg_elevated, font=(FONT_FAMILY, 9), anchor="w",
+            ).pack(side="left", fill="x", expand=True)
+            key = c["candidate_key"]
+            tk.Button(
+                row, text="Dismiss", command=lambda k=key: self._on_dismiss(k),
+                bg=p.bg_card, fg=p.text_secondary, relief="flat", padx=6, pady=1, font=(FONT_FAMILY, 8),
+            ).pack(side="right", padx=2)
+            tk.Button(
+                row, text="Snooze 1h", command=lambda k=key: self._on_snooze(k),
+                bg=p.bg_card, fg=p.accent, relief="flat", padx=6, pady=1, font=(FONT_FAMILY, 8),
+            ).pack(side="right", padx=2)
+
+    def _on_dismiss(self, key: str) -> None:
+        self.ctrl.dismiss_suggestion(key)
+        self._set_feedback("Suggestion dismissed.")
+        self._on_proactive_review()
+
+    def _on_snooze(self, key: str) -> None:
+        self.ctrl.snooze_suggestion(key, minutes=60)
+        self._set_feedback("Suggestion snoozed for 1 hour.")
+        self._on_proactive_review()
 
     def _make_card(self, parent: tk.Frame, title: str, row: int, col: int) -> tk.Text:
         p = self.palette
@@ -284,22 +472,12 @@ class IntelligencePanel(tk.Frame):
 
     def refresh_all(self) -> None:
         brief = self.ctrl.get_briefing_data()
+        try:
+            self.store_badge.config(text=f"STORE: {self.ctrl.store_status.upper()}")
+        except (RuntimeError, tk.TclError):
+            pass
         self._set_text(self.briefing_text, brief["text"])
-
-        if self.ctrl.goal_store is None:
-            self._set_text(self.goals_text, "No persistent goal store configured.")
-        else:
-            goals = self.ctrl.goal_store.list_goals()
-            if not goals:
-                self._set_text(self.goals_text, "No stored goals yet.")
-            else:
-                lines = [
-                    f"[{g.status.upper()}] P{g.priority} {g.title}"
-                    + (f" (due {g.deadline})" if g.deadline else "")
-                    + (" [APPROVAL REQUIRED]" if g.requires_approval else "")
-                    for g in goals
-                ]
-                self._set_text(self.goals_text, "\n".join(lines))
+        self._render_goals()
 
         status = self.ctrl.get_operational_status()
         lines = [status["formatted"]]
@@ -309,15 +487,5 @@ class IntelligencePanel(tk.Frame):
 
     def _on_proactive_review(self) -> None:
         res = self.ctrl.run_proactive_review()
-        if res.get("error"):
-            self._set_text(self.proactive_text, f"Unavailable: {res['error']}")
-            return
-        cands = res.get("candidates") or []
-        if not cands:
-            self._set_text(self.proactive_text, "No proactive suggestions right now.")
-            return
-        lines = [
-            f"[{c['display_status']}] {c['title']} (score={c['score']}, level={c['action_level']})\n  {c['rationale']}"
-            for c in cands
-        ]
-        self._set_text(self.proactive_text, "\n\n".join(lines))
+        self._last_candidates = list(res.get("candidates") or [])
+        self._render_suggestions(self._last_candidates, error=str(res.get("error") or ""))

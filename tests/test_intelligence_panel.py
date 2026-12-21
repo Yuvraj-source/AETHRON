@@ -153,6 +153,70 @@ class TestIntelligencePanel(unittest.TestCase):
         self.assertGreaterEqual(data["world_conflicts"], 1)
         self.assertEqual(len(data["active_goals"]), 1)
 
+    def test_15_desktop_controller_initializes_persistent_store_and_shuts_down(self) -> None:
+        from desktop.controller import (
+            DesktopController,
+            STORE_CONFIGURED_EMPTY,
+            STORE_POPULATED,
+            STORE_UNAVAILABLE,
+        )
+
+        temp_db = Path(self._tmpdir.name) / "dc_goals.db"
+        dc_empty = DesktopController(
+            orchestrator=self.orch,
+            settings_path=Path(self._tmpdir.name) / "settings.json",
+            goal_store_path=temp_db,
+        )
+        self.assertEqual(dc_empty.goal_store_status, STORE_CONFIGURED_EMPTY)
+        dc_empty.goal_store.create_goal("Persistent goal across restart")
+        dc_empty.shutdown()
+        self.assertTrue(dc_empty.proactive_scheduler.is_stopped)
+
+        # Restart reloads persistent goal!
+        dc_reloaded = DesktopController(
+            orchestrator=self.orch,
+            settings_path=Path(self._tmpdir.name) / "settings.json",
+            goal_store_path=temp_db,
+        )
+        self.assertEqual(dc_reloaded.goal_store_status, STORE_POPULATED)
+        self.assertEqual(len(dc_reloaded.goal_store.list_goals()), 1)
+        dc_reloaded.shutdown()
+
+    def test_16_unavailable_and_failed_store_distinguished_from_empty(self) -> None:
+        from desktop.controller import (
+            STORE_LOAD_FAILED,
+            STORE_NOT_CONFIGURED,
+            STORE_UNAVAILABLE,
+        )
+
+        unconf = IntelligenceViewController(orchestrator=self.orch, goal_store=None)
+        self.assertEqual(unconf.get_briefing_data()["store_status"], STORE_NOT_CONFIGURED)
+        self.assertTrue(unconf.get_briefing_data()["empty"])
+
+        unavail = IntelligenceViewController(
+            orchestrator=self.orch, goal_store=None,
+            store_status=STORE_UNAVAILABLE, store_error="Permission denied",
+        )
+        data_u = unavail.get_briefing_data()
+        self.assertEqual(data_u["store_status"], STORE_UNAVAILABLE)
+        self.assertFalse(data_u["empty"])
+        self.assertIn("Permission denied", data_u["text"])
+
+        failed = IntelligenceViewController(
+            orchestrator=self.orch, goal_store=None,
+            store_status=STORE_LOAD_FAILED, store_error="Database corrupt",
+        )
+        data_f = failed.get_briefing_data()
+        self.assertEqual(data_f["store_status"], STORE_LOAD_FAILED)
+        self.assertFalse(data_f["empty"])
+        self.assertIn("Database corrupt", data_f["text"])
+
+    def test_17_allowed_actions_match_lifecycle_status(self) -> None:
+        self.assertIn("pause", self.ctrl.allowed_actions_for_goal(GOAL_ACTIVE))
+        self.assertNotIn("resume", self.ctrl.allowed_actions_for_goal(GOAL_ACTIVE))
+        self.assertIn("resume", self.ctrl.allowed_actions_for_goal(GOAL_PAUSED))
+        self.assertEqual(self.ctrl.allowed_actions_for_goal(GOAL_COMPLETED), [])
+
 
 if __name__ == "__main__":
     unittest.main()

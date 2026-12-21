@@ -268,7 +268,13 @@ class AethronDesktopApp:
         )
         self._views["camera"] = self.camera_panel
         self.intelligence_panel = IntelligencePanel(
-            self.view_host, self.palette, self.controller.orchestrator
+            self.view_host,
+            self.palette,
+            self.controller.orchestrator,
+            goal_store=self.controller.goal_store,
+            proactive_scheduler=self.controller.proactive_scheduler,
+            store_status=self.controller.goal_store_status,
+            store_error=self.controller.goal_store_error,
         )
         self._views["intelligence"] = self.intelligence_panel
         self._build_settings_view()
@@ -1378,6 +1384,8 @@ class AethronDesktopApp:
         self._destroyed = True
         if hasattr(self, "camera_panel"):
             self.camera_panel.stop_if_active()
+        if hasattr(self, "intelligence_panel"):
+            self.intelligence_panel.shutdown()
         self.controller.shutdown()
         self.root.destroy()
 

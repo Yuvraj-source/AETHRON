@@ -32,6 +32,39 @@ STATE_WAITING_APPROVAL = "waiting_for_approval"
 STATE_ERROR = "error"
 STATE_UNAVAILABLE = "unavailable"
 
+# Persistent goal store runtime states (Phase 6.5).
+STORE_NOT_CONFIGURED = "not_configured"
+STORE_UNAVAILABLE = "unavailable"
+STORE_CONFIGURED_EMPTY = "configured_empty"
+STORE_POPULATED = "populated"
+STORE_LOAD_FAILED = "load_failed"
+
+DEFAULT_GOAL_STORE_PATH = Path("data") / "daily_intelligence.db"
+
+
+def init_goal_store(goal_store_path: Optional[Path] = None):
+    """Safely initialize a PersistentGoalStore without fabricating empty state."""
+    if goal_store_path is None:
+        return None, None, None, STORE_NOT_CONFIGURED, "No goal store path configured."
+    try:
+        from core.intelligence.daily_intelligence import (
+            PersistentGoalStore,
+            ProactiveEngine,
+            ProactiveScheduler,
+        )
+
+        path = Path(goal_store_path)
+        store = PersistentGoalStore(path)
+        goals = store.list_goals()
+        engine = ProactiveEngine(store)
+        scheduler = ProactiveScheduler(engine)
+        status = STORE_POPULATED if goals else STORE_CONFIGURED_EMPTY
+        return store, engine, scheduler, status, ""
+    except (OSError, PermissionError) as exc:
+        return None, None, None, STORE_UNAVAILABLE, str(exc)
+    except Exception as exc:
+        return None, None, None, STORE_LOAD_FAILED, str(exc)
+
 
 def _timestamp() -> str:
     return datetime.now().strftime("%H:%M")
@@ -59,6 +92,9 @@ class DesktopController:
         stt_stop: Optional[Callable[[], None]] = None,
         stt_reset: Optional[Callable[[], None]] = None,
         provider_factory: Optional[Callable[..., AIProvider]] = None,
+        goal_store: Optional[Any] = None,
+        goal_store_path: Optional[Path] = None,
+        auto_init_goal_store: bool = False,
     ) -> None:
         self.settings_path = Path(settings_path) if settings_path is not None else None
         self.settings: DesktopSettings = load_settings(self.settings_path)
@@ -66,6 +102,35 @@ class DesktopController:
             orchestrator if orchestrator is not None else AethronOrchestrator()
         )
         self._provider_factory = provider_factory or create_provider
+
+        # Phase 6.5: Shared persistent goal store & bounded proactive scheduler.
+        self.goal_store: Optional[Any] = None
+        self.proactive_engine: Optional[Any] = None
+        self.proactive_scheduler: Optional[Any] = None
+        self.goal_store_status: str = STORE_NOT_CONFIGURED
+        self.goal_store_error: str = ""
+        if goal_store is not None:
+            from core.intelligence.daily_intelligence import ProactiveEngine, ProactiveScheduler
+
+            self.goal_store = goal_store
+            self.proactive_engine = ProactiveEngine(goal_store)
+            self.proactive_scheduler = ProactiveScheduler(self.proactive_engine)
+            try:
+                self.goal_store_status = (
+                    STORE_POPULATED if goal_store.list_goals() else STORE_CONFIGURED_EMPTY
+                )
+            except Exception as exc:
+                self.goal_store_status = STORE_LOAD_FAILED
+                self.goal_store_error = str(exc)
+        elif goal_store_path is not None or auto_init_goal_store:
+            target = Path(goal_store_path) if goal_store_path is not None else DEFAULT_GOAL_STORE_PATH
+            (
+                self.goal_store,
+                self.proactive_engine,
+                self.proactive_scheduler,
+                self.goal_store_status,
+                self.goal_store_error,
+            ) = init_goal_store(target)
 
         # Voice callables (injectable for deterministic testing).
         self._tts_speak = tts_speak
@@ -686,8 +751,13 @@ class DesktopController:
     # -- lifecycle -------------------------------------------------------
 
     def shutdown(self) -> None:
-        """Stop active voice operations cleanly before window close."""
+        """Stop active voice operations and owned proactive scheduler cleanly."""
         self._shutdown.set()
+        if self.proactive_scheduler is not None:
+            try:
+                self.proactive_scheduler.stop()
+            except Exception:
+                pass
         if self._busy_listen:
             self.stop_listening()
         if self._busy_speak:
