@@ -193,6 +193,32 @@ class AethronOrchestrator:
             **kwargs,
         )
 
+    def get_operational_assessment(
+        self,
+        *,
+        experience_store=None,
+        performance_tracker=None,
+        recent_cycles=None,
+        ollama_reachable=None,
+        installed_models=None,
+    ):
+        """Return an honest, probe-backed operational self-assessment (Phase 6.0)."""
+        from core.intelligence.operational import (
+            OperationalSelfAssessment,
+            probe_operational_capabilities,
+        )
+
+        caps = probe_operational_capabilities(
+            ollama_reachable=ollama_reachable,
+            installed_models=installed_models,
+        )
+        return OperationalSelfAssessment(
+            capabilities=caps,
+            experience_store=experience_store,
+            performance_tracker=performance_tracker,
+            recent_cycles=recent_cycles,
+        )
+
     def see_and_answer(
         self,
         question: str = "Describe what you see.",
