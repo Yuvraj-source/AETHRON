@@ -259,6 +259,36 @@ class AethronOrchestrator:
         loop = ScientificInvestigationLoop(causal_world_model=causal_world_model, limits=limits)
         return loop.run(goal, candidates=candidates, evidence_executor=evidence_executor, approved=approved)
 
+    def run_adaptive_investigation(
+        self,
+        question: str,
+        *,
+        hypotheses,
+        executor_fn,
+        available_tools=None,
+        max_steps: int = 5,
+        max_switches: int = 3,
+        execution_mode: str = "deterministic_fixture",
+        adaptive: bool = True,
+    ):
+        """Run an integrated adaptive investigation with strategy switching (Phase 7.9)."""
+        import uuid as _uuid
+        from core.intelligence.adaptive_investigation import (
+            AdaptiveInvestigationRequest,
+            AdaptiveInvestigationRunner,
+        )
+
+        req = AdaptiveInvestigationRequest(
+            investigation_id=f"ainv_{_uuid.uuid4().hex[:8]}",
+            question=question,
+            hypotheses=list(hypotheses),
+            available_tools=available_tools,
+            max_steps=max_steps,
+            max_switches=max_switches,
+            execution_mode=execution_mode,
+        )
+        return AdaptiveInvestigationRunner().run(req, executor_fn, adaptive=adaptive)
+
     def see_and_answer(
         self,
         question: str = "Describe what you see.",
