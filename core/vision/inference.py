@@ -192,23 +192,29 @@ def _default_ollama_vision_call(
     timeout: int,
 ) -> str:
     encoded = base64.b64encode(image_bytes).decode("ascii")
-    payload = {
-        "model": model,
-        "stream": False,
-        "messages": [
-            {"role": "system", "content": _STRUCTURED_VISION_PROMPT},
-            {"role": "user", "content": prompt, "images": [encoded]},
-        ],
-    }
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/api/chat",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return str(data.get("message", {}).get("content", "")).strip()
+
+    def _post(messages: List[Dict[str, Any]]) -> str:
+        payload = {"model": model, "stream": False, "messages": messages}
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return str(data.get("message", {}).get("content", "")).strip()
+
+    text = _post([
+        {"role": "system", "content": _STRUCTURED_VISION_PROMPT},
+        {"role": "user", "content": prompt, "images": [encoded]},
+    ])
+    if text:
+        return text
+    # Fallback for compact vision models (e.g. moondream) that return empty on strict JSON system prompts.
+    return _post([
+        {"role": "user", "content": prompt, "images": [encoded]},
+    ])
 
 
 def run_vision_inference(
