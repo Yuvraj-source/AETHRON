@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import simpledialog, ttk
 from typing import Any, Dict, List, Optional
 
+from desktop.camera_panel import CameraVisionPanel
 from desktop.controller import (
     DesktopController,
     DesktopEvent,
@@ -227,6 +228,7 @@ class AethronDesktopApp:
             ("chat", "◈", "Chat"),
             ("missions", "◎", "Missions"),
             ("voice", "◉", "Voice"),
+            ("camera", "◫", "Camera"),
             ("settings", "⚙", "Settings"),
         ):
             self._build_nav_item(key, icon, caption)
@@ -259,6 +261,10 @@ class AethronDesktopApp:
         self._build_chat_view()
         self._build_missions_view()
         self._build_voice_view()
+        self.camera_panel = CameraVisionPanel(
+            self.view_host, self.palette, self.controller.orchestrator
+        )
+        self._views["camera"] = self.camera_panel
         self._build_settings_view()
         self._select_view("chat")
 
@@ -291,6 +297,8 @@ class AethronDesktopApp:
         self._nav_labels[key] = (icon_lbl, cap_lbl, indicator)
 
     def _select_view(self, key: str) -> None:
+        if self._active_view == "camera" and key != "camera" and hasattr(self, "camera_panel"):
+            self.camera_panel.stop_if_active()
         self._active_view = key
         p = self.palette
         for name, frame in self._views.items():
@@ -1362,6 +1370,8 @@ class AethronDesktopApp:
 
     def _on_close(self) -> None:
         self._destroyed = True
+        if hasattr(self, "camera_panel"):
+            self.camera_panel.stop_if_active()
         self.controller.shutdown()
         self.root.destroy()
 
