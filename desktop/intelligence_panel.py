@@ -65,11 +65,13 @@ class IntelligenceViewController:
         store_status: Optional[str] = None,
         store_error: str = "",
         adoption_manager: Optional[Any] = None,
+        research_store: Optional[Any] = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.goal_store = goal_store
         self.world_model = world_model
         self.adoption_manager = adoption_manager
+        self.research_store = research_store
         self._busy = False
         self._engine: Optional[ProactiveEngine] = None
         self.proactive_scheduler: Optional[ProactiveScheduler] = proactive_scheduler
@@ -271,6 +273,11 @@ class IntelligenceViewController:
         if self.adoption_manager is None:
             return {"rolled_back": False, "reason": "No adoption manager configured."}
         return self.adoption_manager.rollback_strategy(strategy_id, reason=reason)
+
+    def get_research_summary(self, limit: int = 20) -> Dict[str, Any]:
+        if self.research_store is None or not getattr(self.research_store, "enabled", False):
+            return {"enabled": False, "hypotheses": []}
+        return {"enabled": True, "hypotheses": self.research_store.list_hypotheses(limit=limit)}
 
 
 # ---------------------------------------------------------------------------
