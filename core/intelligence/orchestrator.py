@@ -219,6 +219,18 @@ class AethronOrchestrator:
             recent_cycles=recent_cycles,
         )
 
+    def get_daily_briefing(self, goal_store, *, world_model=None):
+        """Return a grounded on-demand daily briefing (Phase 6.1)."""
+        return goal_store.generate_daily_briefing(world_model=world_model)
+
+    def run_proactive_review(self, goal_store, *, trigger_source: str = "goal_review", world_model=None):
+        """Run one bounded proactive trigger pass (Phase 6.2)."""
+        from core.intelligence.daily_intelligence import ProactiveEngine, ProactiveScheduler
+
+        engine = ProactiveEngine(goal_store)
+        scheduler = ProactiveScheduler(engine)
+        return scheduler.trigger(trigger_source, world_model=world_model)
+
     def see_and_answer(
         self,
         question: str = "Describe what you see.",
