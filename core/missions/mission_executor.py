@@ -46,6 +46,7 @@ _SKILL_KEYWORD_MAP: Dict[str, List[str]] = {
     "folder_open": ["folder", "downloads", "documents", "desktop", "pictures"],
     "website_open": ["website", "browser", "google", "youtube", "github"],
     "screenshot": ["screenshot", "capture", "capture screen"],
+    "web_research": ["research", "investigate", "look up", "web search"],
 }
 
 
@@ -148,6 +149,11 @@ def _extract_params(skill_name: str, step_title: str,
             return {"target": target}
         return {}
     if skill_name == "screenshot":
+        return {}
+    if skill_name == "web_research":
+        question = (step_description or step_title or "").strip()
+        if question:
+            return {"question": question}
         return {}
 
     return {}
@@ -1042,6 +1048,17 @@ class MissionExecutor:
                 verification_outcome="unverified",
                 fail_mission=not is_optional,
             )
+            # Preserve partial/unverified output (e.g. partial research with
+            # real sources & citations) instead of silently discarding it.
+            if result.output:
+                try:
+                    with self.engine.store.connect() as db:
+                        db.execute(
+                            "UPDATE mission_steps SET result = ? WHERE id = ?",
+                            (str(result.output), step_id),
+                        )
+                except Exception:
+                    pass
             self._block_downstream_steps(
                 mission_id, prepared,
                 f"Prerequisite step {position} failed verification.",
@@ -1053,6 +1070,7 @@ class MissionExecutor:
                     "position": position,
                     "skill": skill_name,
                     "reason": "verification_failed",
+                    "output": result.output,
                     "error": detail,
                     "message": message,
                 }
@@ -1160,6 +1178,14 @@ class MissionExecutor:
                 verified=False,
             )
 
+        skill = self.registry.get(skill_name)
+        set_ai_provider = getattr(skill, "set_ai_provider", None)
+        prev_provider = None
+        if callable(set_ai_provider) and self.provider is not None:
+            engine = getattr(skill, "engine", None)
+            prev_provider = getattr(engine, "ai_provider", None)
+            set_ai_provider(self.provider)
+
         try:
             return self.registry.execute(
                 skill_name, params, verify=True
@@ -1174,6 +1200,9 @@ class MissionExecutor:
                 ),
                 verified=False,
             )
+        finally:
+            if callable(set_ai_provider) and self.provider is not None:
+                set_ai_provider(prev_provider)
 
     def approve_step_by_position(
         self,
@@ -1358,10 +1387,12 @@ class MissionExecutor:
                 f"- Step {s['position']}: {s['title']} — "
                 f"{s['status']} (verification: {v_label})"
             )
+            if s["result"]:
+                lines.append(f"  Result:\n{s['result']}")
             if s["error"]:
-                lines.append(f"  Error: {s['error'][:200]}")
+                lines.append(f"  Error: {s['error'][:300]}")
             if s["blocked_reason"]:
-                lines.append(f"  Blocked: {s['blocked_reason'][:200]}")
+                lines.append(f"  Blocked: {s['blocked_reason'][:300]}")
 
         remaining = summary["pending"] + summary["blocked"] + summary["running"]
         if remaining:

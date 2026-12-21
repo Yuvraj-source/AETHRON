@@ -34,6 +34,7 @@ from core.memory.memory_store import (
     get_memories as _mem_get_memories,
     get_relevant_memories as _mem_get_relevant,
 )
+from core.research.skill import WebResearchSkill
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +561,7 @@ BUILTIN_SKILLS: List[Skill] = [
     FolderOpenSkill(),
     WebsiteOpenSkill(),
     ScreenshotSkill(),
+    WebResearchSkill(),
 ]
 
 

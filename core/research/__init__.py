@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from core.research.evidence import Source, EvidenceItem, ResearchResult
 from core.research.search_provider import SearchResult, SearchProvider
+from core.research.skill import WebResearchSkill
 
 __all__ = [
     "Source",
@@ -25,4 +26,5 @@ __all__ = [
     "ResearchResult",
     "SearchResult",
     "SearchProvider",
+    "WebResearchSkill",
 ]
