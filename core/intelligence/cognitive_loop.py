@@ -184,6 +184,7 @@ class IntegratedCognitiveLoop:
         prediction_error_store: Optional[Any] = None,
         pel_include_simulated: bool = True,
         pel_min_confidence: float = 0.25,
+        causal_store: Optional[Any] = None,
         capabilities: Optional[Dict[str, Any]] = None,
         limits: Optional[CognitiveCycleLimits] = None,
     ) -> None:
@@ -199,6 +200,7 @@ class IntegratedCognitiveLoop:
         self.prediction_error_store = prediction_error_store
         self.pel_include_simulated = bool(pel_include_simulated)
         self.pel_min_confidence = float(pel_min_confidence)
+        self.causal_store = causal_store
         self.capabilities = dict(capabilities or {})
         self.limits = limits or CognitiveCycleLimits()
         self._cancel_event = threading.Event()
@@ -932,6 +934,12 @@ class IntegratedCognitiveLoop:
                 if cand_les is not None:
                     rec.pel_candidate_lesson = cand_les.to_dict()
                     self.prediction_error_store.save_lesson(cand_les)
+                if self.causal_store is not None and getattr(self.causal_store, "enabled", False) and p_err.error_type in ("unexpected_failure", "verification_mismatch"):
+                    from core.intelligence.causal_reasoning import generate_alternative_hypotheses
+
+                    ckind = "verification" if p_err.error_type == "verification_mismatch" else "tool"
+                    for chyp in generate_alternative_hypotheses(rec.final_outcome, context_kind=ckind):
+                        self.causal_store.save_hypothesis(chyp)
             except Exception as exc:
                 rec.limitations.append(f"PEL post-execution evaluation skipped: {exc}")
             finally:

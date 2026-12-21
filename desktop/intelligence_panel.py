@@ -67,6 +67,7 @@ class IntelligenceViewController:
         adoption_manager: Optional[Any] = None,
         research_store: Optional[Any] = None,
         pel_store: Optional[Any] = None,
+        causal_store: Optional[Any] = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.goal_store = goal_store
@@ -74,6 +75,7 @@ class IntelligenceViewController:
         self.adoption_manager = adoption_manager
         self.research_store = research_store
         self.pel_store = pel_store
+        self.causal_store = causal_store
         self._busy = False
         self._engine: Optional[ProactiveEngine] = None
         self.proactive_scheduler: Optional[ProactiveScheduler] = proactive_scheduler
@@ -285,6 +287,11 @@ class IntelligenceViewController:
         if self.pel_store is None or not hasattr(self.pel_store, "get_summary"):
             return {"enabled": False, "predictions": 0, "errors": 0, "candidate_lessons": 0}
         return self.pel_store.get_summary()
+
+    def get_causal_summary(self) -> Dict[str, Any]:
+        if self.causal_store is None or not hasattr(self.causal_store, "get_summary"):
+            return {"enabled": False, "hypotheses": 0, "supported": 0, "unresolved": 0, "tests": 0}
+        return self.causal_store.get_summary()
 
 
 # ---------------------------------------------------------------------------
