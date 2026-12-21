@@ -23,8 +23,11 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
+from core.intelligence.goals import GoalSpec, interpret_goal
+from core.intelligence.providers.base import AIMessage, AIProvider
 from core.intelligence.safety import DEFAULT_SAFETY_POLICY, SafetyPolicy
 from core.intelligence.skills.registry import SkillRegistry
+from core.intelligence.verification import VerificationEngine
 
 
 class AgentRole(str, Enum):
@@ -146,6 +149,8 @@ class AgentCoordinator:
         *,
         safety: Optional[SafetyPolicy] = None,
         registry: Optional[SkillRegistry] = None,
+        provider: Optional[AIProvider] = None,
+        research_engine: Optional[Any] = None,
         profiles: Optional[Dict[AgentRole, AgentProfile]] = None,
         max_tasks: int = 8,
         max_workers: int = 3,
@@ -153,6 +158,9 @@ class AgentCoordinator:
     ) -> None:
         self.safety = safety or DEFAULT_SAFETY_POLICY
         self.registry = registry
+        self.provider = provider
+        self.research_engine = research_engine
+        self.verifier = VerificationEngine()
         self.profiles: Dict[AgentRole, AgentProfile] = dict(DEFAULT_AGENT_PROFILES)
         if profiles:
             self.profiles.update(profiles)
@@ -310,6 +318,229 @@ class AgentCoordinator:
             status="blocked",
             error="No handler or registered skill assigned to agent task.",
             verified=False,
+        )
+
+    # -- real built-in specialist execution (Phase 4.7) --------------------
+
+    def _default_role_handler(self, role: AgentRole) -> Optional[Callable[[AgentTask], AgentResult]]:
+        if role == AgentRole.RESEARCHER:
+            return self._exec_researcher
+        if role == AgentRole.PLANNER:
+            return self._exec_planner
+        if role == AgentRole.REVIEWER:
+            return self._exec_reviewer
+        return None  # EXECUTOR runs registered skills via _invoke_task directly.
+
+    def _exec_researcher(self, task: AgentTask) -> AgentResult:
+        if self.research_engine is not None:
+            res = self.research_engine.research(task.objective)
+            sources = []
+            get_info = getattr(self.research_engine, "get_all_source_info", None)
+            if callable(get_info):
+                sources = list(get_info() or [])
+            v_rep = self.verifier.verify_research(
+                getattr(res, "summary", ""),
+                sources=sources,
+                conflicting_evidence=getattr(res, "conflicting_evidence", []),
+                limitations=getattr(res, "limitations", []),
+                research_status=getattr(res, "status", "completed"),
+            )
+            ok = getattr(res, "status", "") != "failed" and bool(getattr(res, "summary", "").strip())
+            return AgentResult(
+                task_id=task.task_id,
+                role=task.role,
+                status="completed" if ok else "failed",
+                output=getattr(res, "summary", ""),
+                data={
+                    "sources": sources,
+                    "limitations": list(getattr(res, "limitations", []) or []),
+                    "conflicting_evidence": list(getattr(res, "conflicting_evidence", []) or []),
+                    "verification_status": v_rep.status,
+                },
+                verified=v_rep.verified,
+                error=None if ok else "Research returned no usable summary.",
+            )
+        if self.registry is not None and self.registry.get("web_research") is not None:
+            sr = self.registry.execute("web_research", {"question": task.objective})
+            data = dict(sr.data or {}) if isinstance(sr.data, dict) else {}
+            return AgentResult(
+                task_id=task.task_id,
+                role=task.role,
+                status="completed" if sr.success else "failed",
+                output=sr.output,
+                data=data,
+                verified=bool(sr.verified),
+                error=None if sr.success else (sr.error or "web_research failed."),
+            )
+        if self.provider is not None and self.provider.is_available():
+            resp = self.provider.chat([
+                AIMessage(role="system", content=self.profiles[AgentRole.RESEARCHER].system_guidance),
+                AIMessage(role="user", content=task.objective),
+            ])
+            # Text-only provider claim has no external citations -> verified=False.
+            return AgentResult(
+                task_id=task.task_id,
+                role=task.role,
+                status="completed" if (resp.content or "").strip() else "failed",
+                output=(resp.content or "").strip(),
+                data={"sources": [], "evidence_kind": "model_claim"},
+                verified=False,
+            )
+        return AgentResult(
+            task_id=task.task_id,
+            role=task.role,
+            status="blocked",
+            error="No research engine, web_research skill, or available provider.",
+            verified=False,
+        )
+
+    def _exec_planner(self, task: AgentTask) -> AgentResult:
+        if self.provider is None:
+            return AgentResult(
+                task_id=task.task_id,
+                role=task.role,
+                status="blocked",
+                error="No AIProvider configured for Planner role.",
+                verified=False,
+            )
+        if not self.provider.is_available():
+            return AgentResult(
+                task_id=task.task_id,
+                role=task.role,
+                status="failed",
+                error="Planner provider is unavailable.",
+                verified=False,
+            )
+        avail = [s.name for s in self.registry.list_skills()] if self.registry is not None else []
+        prompt = (
+            f"Goal: {task.objective}\n"
+            f"Available skills: {', '.join(avail) or 'none'}\n"
+            "List 2-4 concise actionable steps."
+        )
+        resp = self.provider.chat([
+            AIMessage(role="system", content=self.profiles[AgentRole.PLANNER].system_guidance),
+            AIMessage(role="user", content=prompt),
+        ])
+        text = (resp.content or "").strip()
+        if not text:
+            return AgentResult(
+                task_id=task.task_id,
+                role=task.role,
+                status="failed",
+                error="Planner provider returned empty output.",
+                verified=False,
+            )
+        return AgentResult(
+            task_id=task.task_id,
+            role=task.role,
+            status="completed",
+            output=text,
+            data={"available_skills": avail, "evidence_kind": "inference"},
+            verified=False,
+        )
+
+    def _exec_reviewer(self, task: AgentTask) -> AgentResult:
+        prior = task.metadata.get("prior_results") or []
+        issues = self.review_results(prior)
+        if self.provider is not None and self.provider.is_available() and prior:
+            digest = "\n".join(
+                f"- {r.task_id} ({r.role.value}): status={r.status}, verified={r.verified}, out={(r.output or '')[:200]}"
+                for r in prior
+            )
+            resp = self.provider.chat([
+                AIMessage(role="system", content=self.profiles[AgentRole.REVIEWER].system_guidance),
+                AIMessage(role="user", content=f"Goal: {task.objective}\nResults:\n{digest}\nGive a concise review."),
+            ])
+            text = (resp.content or "").strip()
+        else:
+            text = "No issues detected." if not issues else "Review issues: " + "; ".join(issues)
+        return AgentResult(
+            task_id=task.task_id,
+            role=task.role,
+            status="rejected" if issues else "completed",
+            output=text,
+            data={"issues": issues, "reviewed_count": len(prior)},
+            verified=False,  # Reviewer synthesis is an assessment, not ground truth.
+            error="; ".join(issues) if issues else None,
+        )
+
+    def coordinate_goal(
+        self,
+        user_goal: str,
+        *,
+        parallel: bool = False,
+        skill_task: Optional[AgentTask] = None,
+    ) -> CoordinationOutcome:
+        """Interpret ``user_goal`` into a :class:`GoalSpec` and run specialist tasks.
+
+        Simple questions/greetings are NOT delegated across multiple agents.
+        """
+        avail = [s.name for s in self.registry.list_skills()] if self.registry is not None else []
+        goal = interpret_goal(user_goal, available_skills=avail)
+
+        if goal.planning_status in ("prohibited", "blocked_missing_capability"):
+            return CoordinationOutcome(
+                status="failed",
+                summary=f"Goal blocked ({goal.planning_status}): {goal.unavailable_capabilities}",
+                verified=False,
+                results=[],
+                trace=list(self.trace_log),
+            )
+
+        if not self.should_delegate(goal.goal_type, step_count=2 if skill_task else 1):
+            return CoordinationOutcome(
+                status="completed_unverified",
+                summary=f"Delegation skipped for '{goal.goal_type}' (handle directly in Core).",
+                verified=False,
+                results=[],
+                trace=list(self.trace_log),
+            )
+
+        tasks: List[AgentTask] = []
+        if goal.goal_type == "research":
+            tasks.append(AgentTask("research_1", AgentRole.RESEARCHER, goal.original_goal))
+        elif goal.goal_type == "multi_step_goal" or skill_task is not None:
+            tasks.append(AgentTask("plan_1", AgentRole.PLANNER, goal.original_goal))
+            if skill_task is not None:
+                if "plan_1" not in skill_task.depends_on:
+                    skill_task.depends_on = [*skill_task.depends_on, "plan_1"]
+                tasks.append(skill_task)
+
+        handlers: Dict[AgentRole, Callable[[AgentTask], AgentResult]] = {
+            AgentRole.RESEARCHER: self._exec_researcher,
+            AgentRole.PLANNER: self._exec_planner,
+            AgentRole.REVIEWER: self._exec_reviewer,
+        }
+        outcome = self.execute_plan(tasks, handlers=handlers, parallel=parallel)
+
+        # Master AETHRON always runs a bounded final Reviewer pass over collected results.
+        review_task = AgentTask(
+            "review_final",
+            AgentRole.REVIEWER,
+            goal.original_goal,
+            metadata={"prior_results": list(outcome.results)},
+        )
+        review_res = self._run_single(review_task, self._exec_reviewer)
+        all_results = [*outcome.results, review_res]
+        all_issues = list(outcome.review_issues)
+        if review_res.status == "rejected" and review_res.error:
+            all_issues.append(review_res.error)
+
+        verified_final = outcome.verified and review_res.status == "completed" and not all_issues
+        final_status = outcome.status
+        if verified_final:
+            final_status = "completed_verified"
+        elif outcome.status == "completed_verified" and not verified_final:
+            final_status = "completed_unverified"
+
+        return CoordinationOutcome(
+            status=final_status,
+            summary=f"{outcome.summary} | reviewer={review_res.status}",
+            verified=verified_final,
+            results=all_results,
+            conflicts=outcome.conflicts,
+            review_issues=all_issues,
+            trace=list(self.trace_log),
         )
 
     def detect_conflicts(self, results: Sequence[AgentResult]) -> List[str]:

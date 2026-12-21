@@ -147,6 +147,14 @@ class AethronOrchestrator:
         return AgentCoordinator(
             safety=self.safety,
             registry=self._get_skill_registry(),
+            provider=self.provider,
+            research_engine=self._research_engine,
+        )
+
+    def coordinate_goal(self, user_goal: str, *, parallel: bool = False, skill_task=None):
+        """Delegate a complex goal through Master AETHRON's specialist coordinator."""
+        return self.get_agent_coordinator().coordinate_goal(
+            user_goal, parallel=parallel, skill_task=skill_task
         )
 
     # -- provider resolution ---------------------------------------------
