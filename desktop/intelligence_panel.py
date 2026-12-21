@@ -64,10 +64,12 @@ class IntelligenceViewController:
         proactive_scheduler: Optional[ProactiveScheduler] = None,
         store_status: Optional[str] = None,
         store_error: str = "",
+        adoption_manager: Optional[Any] = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.goal_store = goal_store
         self.world_model = world_model
+        self.adoption_manager = adoption_manager
         self._busy = False
         self._engine: Optional[ProactiveEngine] = None
         self.proactive_scheduler: Optional[ProactiveScheduler] = proactive_scheduler
@@ -257,7 +259,18 @@ class IntelligenceViewController:
         rep["formatted"] = osa.format_report()
         eng = self._get_engine()
         rep["authorized_routines"] = list(eng.settings.authorized_routines) if eng else []
+        rep["adoption_history"] = self.adoption_manager.list_history(limit=10) if self.adoption_manager else []
         return rep
+
+    def get_adoption_history(self, limit: int = 20) -> List[Dict[str, Any]]:
+        if self.adoption_manager is None:
+            return []
+        return self.adoption_manager.list_history(limit=limit)
+
+    def rollback_adopted_strategy(self, strategy_id: str, *, reason: str = "") -> Dict[str, Any]:
+        if self.adoption_manager is None:
+            return {"rolled_back": False, "reason": "No adoption manager configured."}
+        return self.adoption_manager.rollback_strategy(strategy_id, reason=reason)
 
 
 # ---------------------------------------------------------------------------
