@@ -118,6 +118,7 @@ class CognitiveCycleRecord:
     summary: str = ""
     limitations: List[str] = field(default_factory=list)
     agent_outcome: Optional[Dict[str, Any]] = None
+    experience_advice: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -147,6 +148,7 @@ class CognitiveCycleRecord:
             "summary": self.summary,
             "limitations": list(self.limitations),
             "agent_outcome": dict(self.agent_outcome) if self.agent_outcome else None,
+            "experience_advice": dict(self.experience_advice) if self.experience_advice else None,
         }
 
 
@@ -162,6 +164,7 @@ class IntegratedCognitiveLoop:
         verifier: Optional[VerificationEngine] = None,
         recovery_controller: Optional[RecoveryController] = None,
         outcome_learner: Optional[OutcomeLearner] = None,
+        experience_store: Optional[Any] = None,
         capabilities: Optional[Dict[str, Any]] = None,
         limits: Optional[CognitiveCycleLimits] = None,
     ) -> None:
@@ -171,10 +174,12 @@ class IntegratedCognitiveLoop:
         self.verifier = verifier or VerificationEngine()
         self.recovery_controller = recovery_controller or RecoveryController(max_attempts=2)
         self.outcome_learner = outcome_learner
+        self.experience_store = experience_store
         self.capabilities = dict(capabilities or {})
         self.limits = limits or CognitiveCycleLimits()
         self._cancel_event = threading.Event()
         self._history: List[CognitiveCycleRecord] = []
+        self._last_goal_type: str = "general"
 
     def cancel(self) -> None:
         """Signal cooperative cancellation for the active cognitive cycle."""
@@ -292,6 +297,7 @@ class IntegratedCognitiveLoop:
             camera_available=bool(caps.get("camera_available", False)),
             interactive_browser_available=bool(caps.get("interactive_browser_available", False)),
         )
+        self._last_goal_type = goal_spec.goal_type
         self._transition(
             rec,
             "goal_interpretation",
@@ -583,8 +589,40 @@ class IntegratedCognitiveLoop:
                     continue
 
             # 3d. Strategy Selection (gaps cleared or contradiction requires reassessment).
+            advice_obj = None
+            if self.experience_store is not None and getattr(self.experience_store, "enabled", False):
+                try:
+                    advice_obj = self.experience_store.advise_strategy(
+                        user_goal,
+                        goal_type=goal_spec.goal_type,
+                        gap_types=[g.gap_type for g in gaps],
+                    )
+                    rec.experience_advice = {
+                        "recommended_strategy": advice_obj.recommended_strategy,
+                        "avoid_strategies": list(advice_obj.avoid_strategies),
+                        "warnings": list(advice_obj.warnings),
+                        "confidence": advice_obj.confidence,
+                        "rationale": advice_obj.rationale,
+                        "override_allowed": False,
+                    }
+                    self._transition(
+                        rec, "experience_consultation",
+                        f"Consulted experience store: recommended={advice_obj.recommended_strategy}, avoid={advice_obj.avoid_strategies}.",
+                    )
+                except Exception:
+                    advice_obj = None
+
             selector = strategy_selector or self._default_strategy
-            rec.selected_strategy = selector(goal_spec, gaps, evidence_history)
+            chosen = selector(goal_spec, gaps, evidence_history)
+            if strategy_selector is None and advice_obj is not None:
+                if (
+                    advice_obj.recommended_strategy
+                    and advice_obj.recommended_strategy not in advice_obj.avoid_strategies
+                    and not unresolved_contradiction
+                    and not gaps
+                ):
+                    chosen = advice_obj.recommended_strategy
+            rec.selected_strategy = chosen
             self._transition(
                 rec, "strategy_selection",
                 f"Selected strategy='{rec.selected_strategy}'.",
@@ -743,6 +781,11 @@ class IntegratedCognitiveLoop:
             verified=rec.verified,
             note=outcome,
         )
+        if self.experience_store is not None and getattr(self.experience_store, "enabled", False):
+            try:
+                self.experience_store.record_from_cycle(rec, goal_type=self._last_goal_type)
+            except Exception:
+                pass
         self._history.append(rec)
         if len(self._history) > 50:
             self._history = self._history[-50:]
