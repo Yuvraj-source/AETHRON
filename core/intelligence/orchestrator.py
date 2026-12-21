@@ -21,6 +21,12 @@ from core.intelligence.cognitive import (
     ResultEvaluator,
     assess_task,
 )
+from core.intelligence.verification import (
+    OutcomeLearner,
+    OutcomeSignal,
+    RecoveryController,
+    VerificationEngine,
+)
 from core.intelligence.context import ContextAssembler
 from core.intelligence.conversation_state import ConversationState
 from core.intelligence.identity import (
@@ -81,6 +87,9 @@ class AethronOrchestrator:
         self.conversation = ConversationState()
         self.provider_router = provider_router or ProviderRouter()
         self.evaluator = evaluator or ResultEvaluator()
+        self.verifier = VerificationEngine()
+        self.recovery = RecoveryController()
+        self.outcome_learner = OutcomeLearner()
         self.last_decision: Optional[CognitiveDecision] = None
         self._intent_classifier = IntentClassifier()
         self._reference_resolver = ReferenceResolver(self.conversation)
@@ -317,6 +326,15 @@ class AethronOrchestrator:
                 memory_char_budget=mem_budget,
                 detected_project=detected_project,
             )
+            self.outcome_learner.record(
+                OutcomeSignal(
+                    strategy=assessment.strategy,
+                    provider=routing.provider_name,
+                    succeeded=False,
+                    verified=False,
+                    note="provider_unavailable",
+                )
+            )
             return f"I cannot connect to my intelligence engine: {error}"
         except ProviderError as error:
             evaluation = self.evaluator.evaluate(
@@ -346,6 +364,14 @@ class AethronOrchestrator:
             evaluation=evaluation,
             memory_char_budget=mem_budget,
             detected_project=detected_project,
+        )
+        self.outcome_learner.record(
+            OutcomeSignal(
+                strategy=assessment.strategy,
+                provider=routing.provider_name,
+                succeeded=evaluation.succeeded,
+                verified=evaluation.verified,
+            )
         )
 
         # Persist the interaction in AETHRON's own memory (not the provider's).

@@ -535,6 +535,15 @@ class EvaluationResult:
     suggest_fallback_provider: bool
     issues: List[str] = field(default_factory=list)
     summary: str = ""
+    # Phase 3.9 structured evaluation extensions (backward compatible defaults).
+    generated: bool = True
+    sufficiently_complete: bool = True
+    evidence_supported: bool = False
+    unresolved_uncertainty: bool = False
+    needs_more_info: bool = False
+    status: str = "unverified"
+    evidence_kind: str = "model_claim"
+    limitations: List[str] = field(default_factory=list)
 
 
 class ResultEvaluator:
@@ -547,11 +556,14 @@ class ResultEvaluator:
         *,
         provider_failed: bool = False,
         verified_by_tool: bool = False,
+        evidence_supported: bool = False,
+        evidence_kind: Optional[str] = None,
         retry_count: int = 0,
         max_retries: int = 1,
     ) -> EvaluationResult:
         text = (response_text or "").strip()
         issues: List[str] = []
+        limitations: List[str] = []
 
         if provider_failed:
             issues.append("Provider failed to produce a response.")
@@ -564,6 +576,13 @@ class ResultEvaluator:
                 suggest_fallback_provider=(not assessment.is_sensitive_action),
                 issues=issues,
                 summary="Execution incomplete due to provider failure.",
+                generated=False,
+                sufficiently_complete=False,
+                evidence_supported=False,
+                unresolved_uncertainty=True,
+                needs_more_info=False,
+                status="failed",
+                evidence_kind="unverified",
             )
 
         if not text:
@@ -577,12 +596,20 @@ class ResultEvaluator:
                 suggest_fallback_provider=False,
                 issues=issues,
                 summary="No content produced.",
+                generated=False,
+                sufficiently_complete=False,
+                evidence_supported=False,
+                unresolved_uncertainty=True,
+                needs_more_info=True,
+                status="incomplete",
+                evidence_kind="unverified",
             )
 
         # Never claim tool/mission/research work is verified without tool verification.
         is_verified = verified_by_tool if assessment.needs_verification else False
         if assessment.needs_verification and not verified_by_tool:
             issues.append("Outcome has not been independently verified.")
+            limitations.append("No independent tool or citation verification was performed.")
 
         lower = text.lower()
         looks_incomplete = any(
@@ -597,6 +624,24 @@ class ResultEvaluator:
         if looks_incomplete:
             issues.append("Response reports an error or incomplete execution.")
 
+        has_uncertainty = any(
+            m in lower for m in ("not sure", "uncertain", "cannot verify", "needs clarification")
+        )
+        if looks_incomplete:
+            status = "incomplete"
+        elif is_verified:
+            status = "verified"
+        elif evidence_supported:
+            status = "supported"
+        elif has_uncertainty:
+            status = "uncertain"
+        else:
+            status = "unverified"
+
+        kind = evidence_kind or (
+            "tool_result" if is_verified else ("research_evidence" if evidence_supported else "model_claim")
+        )
+
         return EvaluationResult(
             addressed_objective=not looks_incomplete,
             succeeded=not looks_incomplete,
@@ -606,6 +651,14 @@ class ResultEvaluator:
             suggest_fallback_provider=False,
             issues=issues,
             summary="Completed." if not looks_incomplete else "Completed with errors or missing evidence.",
+            generated=True,
+            sufficiently_complete=not looks_incomplete,
+            evidence_supported=(evidence_supported or is_verified),
+            unresolved_uncertainty=(has_uncertainty or (assessment.needs_verification and not is_verified)),
+            needs_more_info=looks_incomplete,
+            status=status,
+            evidence_kind=kind,
+            limitations=limitations,
         )
 
 
