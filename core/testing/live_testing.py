@@ -41,6 +41,11 @@ from core.intelligence.cognitive_loop import (
     OUTCOME_PARTIALLY_COMPLETED,
 )
 from core.intelligence.evidence_investigation import ManagedHypothesis
+from core.vision.grounding import (
+    STATUS_BLOCKED_MISSING_VISUAL_EVIDENCE,
+    enforce_visual_evidence_gate,
+    is_visual_scene_question,
+)
 from core.world.shadow_world import ShadowWorld, SimulatedAction, SimulatedPlan
 from core.world.world_model import WorldModel
 
@@ -178,6 +183,27 @@ class LiveTestingSessionManager:
             )
 
         try:
+            # Hard visual evidence gate (V01/V02 fix): never route camera/scene
+            # questions into text-only models when no live frame is supplied.
+            if mode in (MODE_NORMAL, MODE_COGNITIVE_LOOP) and is_visual_scene_question(task):
+                gate = enforce_visual_evidence_gate(camera_active=False, frame_bytes=None)
+                return LiveTestRecord(
+                    record_id=rid,
+                    task_description=task,
+                    timestamp=_now_iso(),
+                    execution_mode=mode,
+                    final_status=STATUS_BLOCKED,
+                    verification_status=gate.gate_status,
+                    strategy="visual_evidence_gate",
+                    model_provider=provider_label,
+                    output_text=(
+                        f"Blocked ({gate.gate_status}): {gate.error_detail} "
+                        "Use the Camera panel to capture a live frame and run a vision-capable model (e.g. moondream)."
+                    ),
+                    errors=[gate.error_detail],
+                    latency_s=round(time.monotonic() - t0, 4),
+                )
+
             if mode == MODE_NORMAL:
                 reply = str(self.orchestrator.process(task))
                 return LiveTestRecord(

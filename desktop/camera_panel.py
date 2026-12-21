@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Optional
 
 from core.automation.vision import check_vision_capabilities
 from core.vision.camera import _discover_windows_camera_names, discover_cameras
+from core.vision.grounding import enforce_visual_evidence_gate
 from core.vision.inference import run_vision_inference
 from core.vision.ocr import extract_text_from_image, is_text_or_label_question
 from core.vision.world_bridge import (
@@ -94,6 +95,7 @@ class CameraSessionController:
         self._cached_ocr: Any = None
         self._last_observation: Any = None
         self._prev_observation: Any = None
+        self._last_grounding_meta: Optional[Any] = None
         self.camera_running = False
         self.inferencing = False
         self._selected_model: Optional[str] = None
@@ -276,6 +278,19 @@ class CameraSessionController:
         with self._lock:
             return self._captured_png
 
+    def get_grounding_debug_report(self) -> str:
+        """Return a human-readable Camera Grounding Debug report."""
+        with self._lock:
+            meta = self._last_grounding_meta
+            has_frame = bool(self._captured_png or self._latest_png)
+            frame_bytes = self._captured_png or self._latest_png
+        if meta is None:
+            meta = enforce_visual_evidence_gate(
+                camera_active=self.camera_running,
+                frame_bytes=frame_bytes if has_frame else None,
+            )
+        return meta.format_debug_report()
+
     def ask_about_image(self, question: str) -> bool:
         """Run genuine vision inference asynchronously on the captured (or live) frame."""
         q = (question or "").strip()
@@ -364,17 +379,38 @@ class CameraSessionController:
                         self._prev_observation = self._last_observation
                         self._last_observation = obs
 
+            raw_desc = str(getattr(res, "description", "") or "")
+            res_status = str(getattr(res, "status", "failed") or "failed")
+            meta = enforce_visual_evidence_gate(
+                camera_available=True,
+                camera_active=self.camera_running,
+                frame_bytes=png_bytes,
+                frame_age_s=0.0,
+                frame_passed_to_inference=True,
+                inference_provider=str(getattr(res, "provider", "ollama") or "ollama"),
+                inference_model=str(getattr(res, "model", chosen_model) or ""),
+                inference_ran=(res_status == "ok"),
+                raw_vision_output=raw_desc,
+                final_answer=raw_desc,
+                text_only_fallback_used=False,
+                cached_observation_used=False,
+                inference_error=str(getattr(res, "error", "") or "") if res_status != "ok" else "",
+            )
+            with self._lock:
+                self._last_grounding_meta = meta
+
             elapsed = round(time.monotonic() - t0, 2)
             self._emit_result({
-                "status": getattr(res, "status", "failed"),
+                "status": res_status,
                 "model": getattr(res, "model", chosen_model),
-                "description": getattr(res, "description", ""),
+                "description": raw_desc,
                 "detected_objects": list(getattr(res, "detected_objects", []) or []),
                 "limitations": list(getattr(res, "limitations", []) or []),
                 "error": getattr(res, "error", None),
                 "latency_seconds": elapsed,
                 "retained": False,
                 "verified": False,
+                "grounding": meta.to_dict(),
             })
         except Exception as exc:
             self._emit_result({
