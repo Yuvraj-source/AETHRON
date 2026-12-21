@@ -11,19 +11,24 @@ state, or capabilities because those live here, not in the provider.
 
 from __future__ import annotations
 
+from collections import deque
 import re
-from typing import List, Optional
+from typing import Deque, List, Optional
 
 from core.intelligence.clarification import ClarificationHandler
 from core.intelligence.cognitive import (
     CognitiveDecision,
     ProviderRouter,
     ResultEvaluator,
+    TaskAssessment,
+    RoutingDecision,
     assess_task,
 )
 from core.intelligence.verification import (
     OutcomeLearner,
     OutcomeSignal,
+    RECOVERY_RETRY_TRANSIENT,
+    RECOVERY_SWITCH_PROVIDER,
     RecoveryController,
     VerificationEngine,
 )
@@ -91,6 +96,7 @@ class AethronOrchestrator:
         self.recovery = RecoveryController()
         self.outcome_learner = OutcomeLearner()
         self.last_decision: Optional[CognitiveDecision] = None
+        self._cognitive_trace: Deque[dict] = deque(maxlen=50)
         self._intent_classifier = IntentClassifier()
         self._reference_resolver = ReferenceResolver(self.conversation)
         self._clarification_handler = ClarificationHandler(safety=self.safety)
@@ -188,6 +194,16 @@ class AethronOrchestrator:
             response = greeting_response()
             self._record_interaction(user_message, response)
             self.conversation.record_assistant(response)
+            self._record_trace(
+                path="greeting_fast_path",
+                intent="casual_conversation",
+                strategy="deterministic_greeting",
+                provider="none",
+                model="",
+                status="completed",
+                verified=False,
+                evidence_kind="deterministic",
+            )
             return response
 
         # Explicit mission lifecycle commands (status/list/resume/pause/cancel/
@@ -313,11 +329,63 @@ class AethronOrchestrator:
             memory_char_budget=mem_budget,
         )
 
-        try:
-            ai_response = active_provider.chat(messages)
-        except ProviderUnavailableError as error:
+        recovery_attempts: List[dict] = []
+        ai_response = None
+        last_error: Optional[Exception] = None
+        tried_strategies: List[str] = []
+        attempt = 0
+
+        while True:
+            try:
+                ai_response = active_provider.chat(messages)
+                last_error = None
+                break
+            except ProviderUnavailableError as error:
+                last_error = error
+                plan = self.recovery.decide(
+                    status="failed",
+                    attempt=attempt,
+                    is_sensitive_action=assessment.is_sensitive_action,
+                    transient_error=True,
+                    has_local_fallback=False,
+                    strategy_already_tried=tried_strategies,
+                )
+                if plan.should_continue and plan.strategy == RECOVERY_RETRY_TRANSIENT:
+                    tried_strategies.append(plan.strategy)
+                    attempt = plan.attempt
+                    recovery_attempts.append({
+                        "strategy": plan.strategy,
+                        "reason": plan.reason,
+                        "attempt": plan.attempt,
+                        "outcome": "retrying",
+                    })
+                    continue
+                if plan.should_continue and plan.strategy == RECOVERY_SWITCH_PROVIDER:
+                    fb_routing = self.provider_router.select_provider(
+                        assessment, primary=None
+                    )
+                    if fb_routing.available and fb_routing.provider is not None and fb_routing.provider is not active_provider:
+                        tried_strategies.append(plan.strategy)
+                        attempt = plan.attempt
+                        active_provider = fb_routing.provider
+                        routing = fb_routing
+                        recovery_attempts.append({
+                            "strategy": plan.strategy,
+                            "reason": plan.reason,
+                            "attempt": plan.attempt,
+                            "outcome": f"switched_to_{fb_routing.provider_name}",
+                        })
+                        continue
+                break
+            except ProviderError as error:
+                last_error = error
+                break
+            except Exception as error:  # pragma: no cover - defensive
+                return f"I encountered a problem processing that request: {error}"
+
+        if last_error is not None or ai_response is None:
             evaluation = self.evaluator.evaluate(
-                assessment, "", provider_failed=True
+                assessment, "", provider_failed=True, retry_count=attempt
             )
             self.last_decision = CognitiveDecision(
                 assessment=assessment,
@@ -332,31 +400,42 @@ class AethronOrchestrator:
                     provider=routing.provider_name,
                     succeeded=False,
                     verified=False,
-                    note="provider_unavailable",
+                    required_correction=bool(recovery_attempts),
+                    note=type(last_error).__name__ if last_error else "provider_error",
                 )
             )
-            return f"I cannot connect to my intelligence engine: {error}"
-        except ProviderError as error:
-            evaluation = self.evaluator.evaluate(
-                assessment, "", provider_failed=True
+            self._record_trace(
+                path="direct_chat",
+                intent=assessment.intent,
+                strategy=assessment.strategy,
+                provider=routing.provider_name,
+                model=routing.model,
+                project=detected_project,
+                status=evaluation.status,
+                verified=False,
+                evidence_kind=evaluation.evidence_kind,
+                recovery_attempts=recovery_attempts,
             )
-            self.last_decision = CognitiveDecision(
-                assessment=assessment,
-                routing=routing,
-                evaluation=evaluation,
-                memory_char_budget=mem_budget,
-                detected_project=detected_project,
-            )
-            return f"I encountered a problem with my intelligence engine: {error}"
-        except Exception as error:  # pragma: no cover - defensive
-            return f"I encountered a problem processing that request: {error}"
+            if isinstance(last_error, ProviderUnavailableError):
+                return f"I cannot connect to my intelligence engine: {last_error}"
+            return f"I encountered a problem with my intelligence engine: {last_error}"
 
         content = (ai_response.content or "").strip()
         if not content:
             return "I couldn't formulate a response. Please ask me again."
 
+        if assessment.complexity == "complex":
+            v_report = self.verifier.verify_reasoning(content)
+        else:
+            v_report = self.verifier.verify_conversation(content)
+
         evaluation = self.evaluator.evaluate(
-            assessment, content, provider_failed=False, verified_by_tool=False
+            assessment,
+            content,
+            provider_failed=False,
+            verified_by_tool=v_report.verified,
+            evidence_supported=v_report.evidence_supported,
+            evidence_kind=v_report.evidence_kind,
         )
         self.last_decision = CognitiveDecision(
             assessment=assessment,
@@ -371,7 +450,20 @@ class AethronOrchestrator:
                 provider=routing.provider_name,
                 succeeded=evaluation.succeeded,
                 verified=evaluation.verified,
+                required_correction=bool(recovery_attempts),
             )
+        )
+        self._record_trace(
+            path="direct_chat",
+            intent=assessment.intent,
+            strategy=assessment.strategy,
+            provider=routing.provider_name,
+            model=routing.model,
+            project=detected_project,
+            status=evaluation.status,
+            verified=evaluation.verified,
+            evidence_kind=evaluation.evidence_kind,
+            recovery_attempts=recovery_attempts,
         )
 
         # Persist the interaction in AETHRON's own memory (not the provider's).
@@ -617,6 +709,27 @@ class AethronOrchestrator:
             if not mission_id:
                 return "No mission is ready to start."
             result = executor.execute_mission(mission_id)
+            m_after = engine.get(mission_id)
+            v_report = self.verifier.verify_mission(m_after or {})
+            self.outcome_learner.record(
+                OutcomeSignal(
+                    strategy="mission",
+                    provider=getattr(self.provider, "name", "default") if self.provider else "default",
+                    succeeded=(result.get("status") == "completed"),
+                    verified=v_report.verified,
+                    note=v_report.status,
+                )
+            )
+            self._record_trace(
+                path="mission_execute",
+                intent="task_mission_request",
+                strategy="mission",
+                provider=getattr(self.provider, "name", "default") if self.provider else "default",
+                model=getattr(self.provider, "model", "") if self.provider else "",
+                status=v_report.status,
+                verified=v_report.verified,
+                evidence_kind=v_report.evidence_kind,
+            )
             report = executor.format_progress_report(mission_id)
             msg = result.get("message") or ""
             return f"{msg}\n\n{report}" if msg else report
@@ -718,6 +831,38 @@ class AethronOrchestrator:
 
         # Store research source metadata for follow-up conversation support.
         self._last_research_sources = self._research_engine.get_all_source_info()
+
+        # Phase 4.0: Verify research output against actual sources/citations.
+        v_report = self.verifier.verify_research(
+            result.summary,
+            sources=self._last_research_sources,
+            conflicting_evidence=result.conflicting_evidence,
+            limitations=result.limitations,
+            research_status=result.status,
+        )
+        p_name = getattr(provider, "name", "unknown")
+        p_model = getattr(provider, "model", "")
+        self.outcome_learner.record(
+            OutcomeSignal(
+                strategy="research",
+                provider=p_name,
+                succeeded=(result.status == "completed" and v_report.evidence_supported),
+                verified=v_report.verified,
+                note=v_report.status,
+            )
+        )
+        self._record_trace(
+            path="research",
+            intent="research_request",
+            strategy="research",
+            provider=p_name,
+            model=p_model,
+            status=v_report.status,
+            verified=v_report.verified,
+            evidence_kind=v_report.evidence_kind,
+            citations=v_report.citations_preserved,
+            untrusted_flagged=v_report.untrusted_content_flagged,
+        )
 
         # Persist the interaction.
         try:
@@ -828,6 +973,44 @@ class AethronOrchestrator:
     ) -> dict:
         """Ask the safety policy whether ``action`` may be executed."""
         return self.safety.validate_tool_execution(action, user_approved, context)
+
+    # -- cognitive diagnostics (Phase 4.0) --------------------------------
+
+    def _record_trace(
+        self,
+        *,
+        path: str,
+        intent: str,
+        strategy: str,
+        provider: str,
+        model: str,
+        status: str,
+        verified: bool,
+        evidence_kind: str,
+        project: Optional[str] = None,
+        recovery_attempts: Optional[List[dict]] = None,
+        citations: int = 0,
+        untrusted_flagged: bool = False,
+    ) -> None:
+        self._cognitive_trace.append({
+            "path": path,
+            "intent": intent,
+            "strategy": strategy,
+            "provider": provider,
+            "model": model,
+            "project": project,
+            "status": status,
+            "verified": verified,
+            "evidence_kind": evidence_kind,
+            "recovery_attempts": list(recovery_attempts or []),
+            "citations": citations,
+            "untrusted_flagged": untrusted_flagged,
+        })
+
+    def get_cognitive_trace(self, limit: int = 10) -> List[dict]:
+        """Return bounded recent cognitive execution snapshots (no raw prompts or secrets)."""
+        limit = max(1, min(int(limit), 50))
+        return list(self._cognitive_trace)[-limit:]
 
     # -- persistence helpers ---------------------------------------------
 
