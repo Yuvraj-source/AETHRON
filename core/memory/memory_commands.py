@@ -8,6 +8,8 @@ from core.memory.memory_store import (
     get_memory,
     update_memory,
     forget_memory,
+    archive_memory,
+    get_conflicting_memories,
 )
 
 
@@ -119,6 +121,29 @@ def handle_memory_command(text):
             return f"Memory {memory_id} has been deleted."
 
         return f"I couldn't delete memory {memory_id}."
+
+    # Archive (soft-delete) a memory by ID.
+    match = re.fullmatch(
+        r"archive memory(?: number)?\s+(\d+)[.!]?",
+        lower,
+    )
+    if match:
+        memory_id = int(match.group(1))
+        if not get_memory(memory_id):
+            return f"I couldn't find memory {memory_id}."
+        if archive_memory(memory_id):
+            return f"Memory {memory_id} has been archived."
+        return f"I couldn't archive memory {memory_id}."
+
+    # Show conflicting memories awaiting review.
+    if lower in ("show conflicting memories", "memory conflicts", "list memory conflicts"):
+        conflicts = get_conflicting_memories(limit=10)
+        if not conflicts:
+            return "There are no conflicting memories right now."
+        return "Conflicting memories needing review:\n" + "\n".join(
+            f"Memory {item['id']} [{item['category']}]: {item['content']}"
+            for item in conflicts
+        )
 
     # List recent memories.
     if lower in ("list my memories", "show my memories"):

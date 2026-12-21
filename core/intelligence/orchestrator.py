@@ -270,10 +270,13 @@ class AethronOrchestrator:
             extra_parts.append(mission_context)
         extra_context = "\n\n".join(extra_parts) if extra_parts else None
 
+        # Detect known project context from stored memories when available.
+        detected_project = self._detect_active_project(user_message)
+
         # Assemble context: identity (system prompt), summaries, memories,
         # recent conversation history, and resolved reference context.
         messages = self.context.assemble(
-            user_message, extra_context=extra_context
+            user_message, extra_context=extra_context, project=detected_project
         )
 
         try:
@@ -762,11 +765,63 @@ class AethronOrchestrator:
         except Exception:
             return []
 
-    def get_relevant_memories(self, query: str, limit: int = 7) -> List[dict]:
+    def _detect_active_project(self, user_message: str) -> Optional[str]:
+        """Detect if ``user_message`` references a project present in memory."""
         try:
+            from core.memory.knowledge import detect_project_from_text
+
+            memories = memory_store.get_memories(limit=200, include_inactive=False)
+            projects = sorted({
+                m["project"] for m in memories
+                if isinstance(m, dict) and m.get("project")
+            })
+            return detect_project_from_text(user_message, projects)
+        except Exception:
+            return None
+
+    def get_relevant_memories(
+        self, query: str, limit: int = 7, project: Optional[str] = None
+    ) -> List[dict]:
+        try:
+            if project is not None:
+                return list(
+                    memory_store.get_relevant_memories(
+                        query, limit=limit, project=project
+                    ) or []
+                )
             return list(memory_store.get_relevant_memories(query, limit=limit) or [])
         except Exception:
             return []
+
+    def list_memories(
+        self, limit: int = 30, project: Optional[str] = None, category: Optional[str] = None
+    ) -> List[dict]:
+        try:
+            return list(
+                memory_store.get_memories(
+                    limit=limit, project=project, category=category
+                ) or []
+            )
+        except Exception:
+            return []
+
+    def list_conflicting_memories(self, limit: int = 20) -> List[dict]:
+        try:
+            return list(memory_store.get_conflicting_memories(limit=limit) or [])
+        except Exception:
+            return []
+
+    def update_memory_record(self, memory_id: int, **kwargs) -> bool:
+        try:
+            return bool(memory_store.update_memory(memory_id, **kwargs))
+        except Exception:
+            return False
+
+    def forget_memory_record(self, memory_id: int) -> bool:
+        try:
+            return bool(memory_store.forget_memory(memory_id))
+        except Exception:
+            return False
 
     def __repr__(self) -> str:
         provider_name = self.provider.name if self.provider else "default"

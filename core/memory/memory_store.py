@@ -1,4 +1,11 @@
-﻿
+﻿"""Persistent SQLite memory store for AETHRON Core.
+
+Uses additive SQLite migrations so existing memory and conversation records
+are always preserved. All new Phase 3.7 metadata fields (confidence, project,
+tags, supersedes_id, conflict_status) have safe defaults.
+"""
+
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -12,8 +19,28 @@ DB_PATH = MEMORY_DIR / "aethron_memory.db"
 MEMORY_CATEGORIES = {
     "general", "personal", "preferences", "career",
     "finance", "health", "projects", "goals",
-    "aethron", "business", "technical"
+    "decisions", "workflows", "lessons", "summaries",
+    "aethron", "business", "technical",
 }
+
+CATEGORY_ALIASES = {
+    "project": "projects",
+    "preference": "preferences",
+    "goal": "goals",
+    "decision": "decisions",
+    "workflow": "workflows",
+    "routine": "workflows",
+    "lesson": "lessons",
+    "lessons_learned": "lessons",
+    "summary": "summaries",
+    "conversation_summary": "summaries",
+    "knowledge": "technical",
+    "professional": "career",
+    "user_fact": "personal",
+    "fact": "general",
+}
+
+CONFLICT_STATUSES = {"none", "superseded", "conflict"}
 
 STOP_WORDS = {
     "about", "what", "when", "where", "which", "would",
@@ -22,8 +49,21 @@ STOP_WORDS = {
     "does", "will", "into", "then", "than", "them",
     "they", "were", "been", "being", "some", "more",
     "remember", "the", "and", "for", "you", "are",
-    "was", "how", "why", "can", "did", "has", "had"
+    "was", "how", "why", "can", "did", "has", "had",
 }
+
+# Deterministic patterns blocking credentials and secrets from memory storage.
+_SECRET_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
+    re.compile(
+        r"\b(?:api[_\s-]?key|secret[_\s-]?key|access[_\s-]?token|password|passwd|auth[_\s-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9\-._~+/!@#$%^&*]{6,}",
+        re.IGNORECASE,
+    ),
+)
 
 
 def _now():
@@ -31,14 +71,81 @@ def _now():
 
 
 def _normalise(text):
-    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
 
 
 def _tokens(text):
     return {
-        word for word in re.findall(r"[a-z0-9]+", text.lower())
+        word for word in re.findall(r"[a-z0-9]+", (text or "").lower())
         if len(word) > 2 and word not in STOP_WORDS
     }
+
+
+def normalize_category(category):
+    """Normalize category names and legacy singular aliases."""
+    if not isinstance(category, str) or not category.strip():
+        return "general"
+    cleaned = category.strip().lower()
+    cleaned = CATEGORY_ALIASES.get(cleaned, cleaned)
+    return cleaned if cleaned in MEMORY_CATEGORIES else "general"
+
+
+def contains_sensitive_secret(text):
+    """Return True if ``text`` appears to contain an API key, token, or password."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
+
+
+def _normalize_tags(tags):
+    if not tags:
+        return []
+    if isinstance(tags, str):
+        try:
+            parsed = json.loads(tags)
+            if isinstance(parsed, list):
+                tags = parsed
+            else:
+                tags = [tags]
+        except (ValueError, TypeError):
+            tags = [t.strip() for t in tags.split(",") if t.strip()]
+    if not isinstance(tags, (list, tuple, set)):
+        return []
+    cleaned = []
+    seen = set()
+    for tag in tags:
+        if not isinstance(tag, str):
+            continue
+        t = re.sub(r"\s+", "-", tag.strip().lower())[:40]
+        if t and t not in seen:
+            seen.add(t)
+            cleaned.append(t)
+    return cleaned[:12]
+
+
+def _normalize_project(project):
+    if not isinstance(project, str):
+        return None
+    cleaned = project.strip()
+    return cleaned[:80] if cleaned else None
+
+
+def _row_to_memory(row):
+    item = dict(row)
+    raw_tags = item.get("tags")
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        try:
+            parsed = json.loads(raw_tags)
+            item["tags"] = parsed if isinstance(parsed, list) else []
+        except (ValueError, TypeError):
+            item["tags"] = []
+    else:
+        item["tags"] = []
+    if item.get("confidence") is None:
+        item["confidence"] = 0.8
+    if item.get("conflict_status") is None:
+        item["conflict_status"] = "none"
+    return item
 
 
 def get_connection():
@@ -68,7 +175,7 @@ def get_connection():
         )
     """)
 
-    # Additive migration: preserve existing memory records.
+    # Additive migration: preserve all existing memory records.
     columns = {
         row["name"]
         for row in connection.execute(
@@ -80,7 +187,13 @@ def get_connection():
         "importance": "INTEGER NOT NULL DEFAULT 3",
         "source": "TEXT NOT NULL DEFAULT 'conversation'",
         "updated_at": "TEXT",
-        "is_active": "INTEGER NOT NULL DEFAULT 1"
+        "is_active": "INTEGER NOT NULL DEFAULT 1",
+        # Phase 3.7 additive structured metadata columns.
+        "confidence": "REAL NOT NULL DEFAULT 0.8",
+        "project": "TEXT",
+        "tags": "TEXT",
+        "supersedes_id": "INTEGER",
+        "conflict_status": "TEXT NOT NULL DEFAULT 'none'",
     }
 
     for column, definition in migrations.items():
@@ -115,6 +228,16 @@ def get_connection():
     connection.execute("""
         CREATE INDEX IF NOT EXISTS idx_memories_active
         ON memories(is_active)
+    """)
+
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_memories_project
+        ON memories(project)
+    """)
+
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_memories_conflict
+        ON memories(conflict_status)
     """)
 
     connection.execute("""
@@ -160,7 +283,12 @@ def save_memory(
     content,
     category="general",
     importance=3,
-    source="conversation"
+    source="conversation",
+    confidence=0.8,
+    project=None,
+    tags=None,
+    supersedes_id=None,
+    conflict_status="none",
 ):
     if not isinstance(content, str):
         return False
@@ -170,22 +298,42 @@ def save_memory(
     if not content or len(content) > 500:
         return False
 
-    category = (category or "general").strip().lower()
-    if category not in MEMORY_CATEGORIES:
-        category = "general"
+    if contains_sensitive_secret(content):
+        return False
 
+    category = normalize_category(category)
     importance = max(1, min(int(importance), 5))
     source = (source or "conversation").strip()[:80]
+    try:
+        confidence = max(0.0, min(float(confidence), 1.0))
+    except (ValueError, TypeError):
+        confidence = 0.8
 
+    project = _normalize_project(project)
+    norm_tags = _normalize_tags(tags)
+    tags_json = json.dumps(norm_tags) if norm_tags else None
+    conflict_status = (conflict_status or "none").strip().lower()
+    if conflict_status not in CONFLICT_STATUSES:
+        conflict_status = "none"
+
+    if supersedes_id is not None:
+        try:
+            supersedes_id = int(supersedes_id)
+        except (ValueError, TypeError):
+            supersedes_id = None
+
+    now = _now()
     with get_connection() as connection:
         cursor = connection.execute(
             """INSERT OR IGNORE INTO memories
                (category, content, created_at, updated_at,
-                importance, source, is_active)
-               VALUES (?, ?, ?, ?, ?, ?, 1)""",
+                importance, source, is_active, confidence,
+                project, tags, supersedes_id, conflict_status)
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)""",
             (
-                category, content, _now(), _now(),
-                importance, source
+                category, content, now, now,
+                importance, source, confidence,
+                project, tags_json, supersedes_id, conflict_status,
             )
         )
 
@@ -195,49 +343,80 @@ def save_memory(
                 """UPDATE memories
                    SET is_active = 1, updated_at = ?
                    WHERE content = ?""",
-                (_now(), content)
+                (now, content)
             )
 
         return cursor.rowcount > 0
 
 
-def get_memories(limit=30, include_inactive=False):
+def get_memories(limit=30, include_inactive=False, project=None, category=None):
     limit = max(1, min(int(limit), 1000))
+
+    conditions = []
+    params = []
+
+    if not include_inactive:
+        conditions.append("is_active = 1")
+
+    if project is not None:
+        norm_proj = _normalize_project(project)
+        if norm_proj:
+            conditions.append("LOWER(project) = LOWER(?)")
+            params.append(norm_proj)
+
+    if category is not None:
+        norm_cat = normalize_category(category)
+        # Match both canonical plural and legacy singular aliases read-only.
+        alias_set = {norm_cat}
+        for alias, target in CATEGORY_ALIASES.items():
+            if target == norm_cat:
+                alias_set.add(alias)
+        placeholders = ",".join("?" for _ in alias_set)
+        conditions.append(f"LOWER(category) IN ({placeholders})")
+        params.extend(sorted(alias_set))
 
     query = """
         SELECT id, category, content, importance, source,
-               created_at, updated_at, is_active
+               created_at, updated_at, is_active,
+               confidence, project, tags, supersedes_id, conflict_status
         FROM memories
     """
-
-    if not include_inactive:
-        query += " WHERE is_active = 1"
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
 
     query += " ORDER BY importance DESC, id DESC LIMIT ?"
+    params.append(limit)
 
     with get_connection() as connection:
-        rows = connection.execute(query, (limit,)).fetchall()
+        rows = connection.execute(query, tuple(params)).fetchall()
 
-    return [dict(row) for row in rows]
+    return [_row_to_memory(row) for row in rows]
 
 
 def get_memory(memory_id):
     with get_connection() as connection:
         row = connection.execute(
             """SELECT id, category, content, importance, source,
-                      created_at, updated_at, is_active
+                      created_at, updated_at, is_active,
+                      confidence, project, tags, supersedes_id, conflict_status
                FROM memories WHERE id = ?""",
             (int(memory_id),)
         ).fetchone()
 
-    return dict(row) if row else None
+    return _row_to_memory(row) if row else None
 
 
 def update_memory(
     memory_id,
     content=None,
     category=None,
-    importance=None
+    importance=None,
+    confidence=None,
+    project=...,
+    tags=...,
+    conflict_status=None,
+    supersedes_id=...,
+    is_active=None,
 ):
     existing = get_memory(memory_id)
 
@@ -250,15 +429,14 @@ def update_memory(
         else existing["content"]
     )
 
-    if len(new_content) > 500:
+    if len(new_content) > 500 or contains_sensitive_secret(new_content):
         return False
 
     new_category = (
-        (category or existing["category"]).strip().lower()
+        normalize_category(category)
+        if category is not None
+        else existing["category"]
     )
-
-    if new_category not in MEMORY_CATEGORIES:
-        new_category = "general"
 
     new_importance = (
         existing["importance"]
@@ -266,19 +444,51 @@ def update_memory(
         else max(1, min(int(importance), 5))
     )
 
+    if confidence is None:
+        new_confidence = existing.get("confidence", 0.8)
+    else:
+        try:
+            new_confidence = max(0.0, min(float(confidence), 1.0))
+        except (ValueError, TypeError):
+            new_confidence = existing.get("confidence", 0.8)
+
+    new_project = existing.get("project") if project is ... else _normalize_project(project)
+    if tags is ...:
+        new_tags_json = json.dumps(existing.get("tags") or []) if existing.get("tags") else None
+    else:
+        norm_tags = _normalize_tags(tags)
+        new_tags_json = json.dumps(norm_tags) if norm_tags else None
+
+    if conflict_status is None:
+        new_conflict = existing.get("conflict_status", "none")
+    else:
+        cs = str(conflict_status).strip().lower()
+        new_conflict = cs if cs in CONFLICT_STATUSES else existing.get("conflict_status", "none")
+
+    new_supersedes = existing.get("supersedes_id") if supersedes_id is ... else supersedes_id
+    new_active = existing.get("is_active", 1) if is_active is None else (1 if is_active else 0)
+
     try:
         with get_connection() as connection:
             cursor = connection.execute(
                 """UPDATE memories
                    SET content = ?, category = ?, importance = ?,
-                       updated_at = ?, is_active = 1
+                       updated_at = ?, is_active = ?,
+                       confidence = ?, project = ?, tags = ?,
+                       supersedes_id = ?, conflict_status = ?
                    WHERE id = ?""",
                 (
                     new_content,
                     new_category,
                     new_importance,
                     _now(),
-                    int(memory_id)
+                    new_active,
+                    new_confidence,
+                    new_project,
+                    new_tags_json,
+                    new_supersedes,
+                    new_conflict,
+                    int(memory_id),
                 )
             )
         return cursor.rowcount > 0
@@ -288,68 +498,82 @@ def update_memory(
         return False
 
 
-def get_relevant_memories(query, limit=5):
+def get_relevant_memories(query, limit=5, project=None, include_conflicts=False):
+    """Retrieve ranked memories relevant to ``query``.
+
+    Delegates to :func:`core.memory.knowledge.retrieve_ranked_memories` when
+    available so retrieval benefits from lexical + n-gram cosine similarity,
+    category normalization, recency, confidence, and project isolation.
+    """
     if not isinstance(query, str) or not query.strip():
         return []
 
     limit = max(1, min(int(limit), 50))
-    query_normalised = _normalise(query)
-    query_words = _tokens(query)
+    memories = get_memories(1000, include_inactive=False)
 
-    if not query_words:
-        return []
+    try:
+        from core.memory.knowledge import retrieve_ranked_memories
 
-    memories = get_memories(1000)
-    scored = []
+        return retrieve_ranked_memories(
+            query,
+            memories,
+            limit=limit,
+            project=project,
+            include_conflicts=include_conflicts,
+        )
+    except Exception:
+        # Pure lexical fallback if knowledge module cannot be imported.
+        query_normalised = _normalise(query)
+        query_words = _tokens(query)
+        if not query_words:
+            return []
 
-    for memory in memories:
-        content = memory["content"]
-        category = memory["category"]
+        scored = []
+        for memory in memories:
+            if project is not None and memory.get("project"):
+                if memory["project"].lower() != project.strip().lower():
+                    continue
+            content = memory["content"]
+            category = normalize_category(memory["category"])
 
-        content_normalised = _normalise(content)
-        content_words = _tokens(content)
-        category_words = _tokens(category)
+            content_normalised = _normalise(content)
+            content_words = _tokens(content)
+            category_words = _tokens(category)
 
-        overlap = len(query_words & content_words)
-        category_overlap = len(query_words & category_words)
+            overlap = len(query_words & content_words)
+            category_overlap = len(query_words & category_words)
+            if overlap == 0 and category_overlap == 0 and query_normalised not in content_normalised:
+                continue
 
-        # Weighted matching.
-        score = overlap * 2.0
-        score += category_overlap * 3.0
+            score = overlap * 2.0 + category_overlap * 3.0
+            if query_normalised in content_normalised:
+                score += 5.0
+            score += memory["importance"] * 0.25
 
-        # Exact phrase relevance.
-        if query_normalised in content_normalised:
-            score += 5.0
-
-        # Importance contributes without dominating relevance.
-        score += memory["importance"] * 0.25
-
-        if score > 0:
             scored.append((score, memory["id"], memory))
 
-    scored.sort(
-        key=lambda item: (item[0], item[1]),
-        reverse=True
-    )
-
-    return [item[2] for item in scored[:limit]]
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:limit]]
 
 
 def get_memories_by_category(category, limit=100):
-    category = (category or "").strip().lower()
+    return get_memories(limit=limit, include_inactive=False, category=category)
 
+
+def get_conflicting_memories(limit=50):
+    limit = max(1, min(int(limit), 500))
     with get_connection() as connection:
         rows = connection.execute(
-            """SELECT id, category, content, importance,
-                      source, created_at, updated_at
+            """SELECT id, category, content, importance, source,
+                      created_at, updated_at, is_active,
+                      confidence, project, tags, supersedes_id, conflict_status
                FROM memories
-               WHERE category = ? AND is_active = 1
-               ORDER BY importance DESC, id DESC
+               WHERE conflict_status = 'conflict'
+               ORDER BY updated_at DESC, id DESC
                LIMIT ?""",
-            (category, max(1, min(int(limit), 500)))
+            (limit,)
         ).fetchall()
-
-    return [dict(row) for row in rows]
+    return [_row_to_memory(row) for row in rows]
 
 
 def forget_memory(memory_id):
@@ -362,7 +586,20 @@ def forget_memory(memory_id):
     return cursor.rowcount > 0
 
 
-def archive_memory(memory_id):
+def archive_memory(memory_id, conflict_status=None):
+    if conflict_status is not None:
+        cs = str(conflict_status).strip().lower()
+        if cs not in CONFLICT_STATUSES:
+            cs = "none"
+        with get_connection() as connection:
+            cursor = connection.execute(
+                """UPDATE memories
+                   SET is_active = 0, conflict_status = ?, updated_at = ?
+                   WHERE id = ?""",
+                (cs, _now(), int(memory_id))
+            )
+        return cursor.rowcount > 0
+
     with get_connection() as connection:
         cursor = connection.execute(
             """UPDATE memories
