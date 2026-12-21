@@ -17,6 +17,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
+from core.automation.windows_apps import (
+    launch_windows_app,
+    open_url_in_default_browser,
+    parse_open_intent_steps,
+)
 from core.testing.goal_contract import (
     ExecutionContract,
     validate_contract_before_execution,
@@ -102,6 +107,7 @@ class ParsedLocalAction:
     folder_name: str = ""
     filename: str = ""
     filenames_only: bool = False
+    open_steps: Optional[List[Dict[str, str]]] = None
     requires_approval: bool = True
     scope_summary: str = ""
     contract: Optional[ExecutionContract] = None
@@ -208,6 +214,19 @@ def parse_local_task(task_description: str) -> ParsedLocalAction:
                 contract=contract,
             )
 
+    # 1c. General Windows app / browser open (single or multi-step).
+    if re.search(r"\b(?:open|launch|start)\b", low) and "create" not in low:
+        steps = parse_open_intent_steps(text)
+        if steps:
+            summary_items = ", ".join(f"{s['action_kind']}:{s['target']}" for s in steps)
+            return ParsedLocalAction(
+                kind="windows_open_steps",
+                target=steps[0]["target"],
+                open_steps=steps,
+                requires_approval=True,
+                scope_summary=f"Execute {len(steps)} Windows open step(s): {summary_items}.",
+            )
+
     # 2. Identify target directory (explicit Windows path or Downloads folder).
     target_dir = ""
     m_path = _WIN_PATH_RE.search(text)
@@ -277,6 +296,39 @@ def execute_parsed_local_action(
             "verified": False,
             "tool": "browser_open",
             "output": f"Default web browser launch requested for {action.target}. Page load is NOT independently verified.",
+        }
+
+    if action.kind == "windows_open_steps":
+        step_results: List[Dict[str, Any]] = []
+        any_failed = False
+        all_verified = True
+        for st in (action.open_steps or []):
+            if st["action_kind"] == "open_browser":
+                res = open_url_in_default_browser(st["target"], approved=True, opener=browser_opener)
+            else:
+                res = launch_windows_app(st["target"], approved=True)
+            step_results.append(res.to_dict())
+            if res.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                any_failed = True
+                all_verified = False
+            elif not res.verified:
+                all_verified = False
+        out_lines = [r.get("output") or r.get("error") or r["status"] for r in step_results]
+        if any_failed and any(r.get("process_started") for r in step_results):
+            final = "partial"
+        elif any_failed:
+            final = "failed"
+        elif all_verified:
+            final = "completed_verified"
+        else:
+            final = "completed_unverified"
+        return {
+            "status": final,
+            "verified": all_verified and not any_failed,
+            "tool": "windows_apps",
+            "steps": step_results,
+            "output": "\n".join(out_lines),
+            "error": "; ".join(r["error"] for r in step_results if r.get("error")),
         }
 
     if action.kind == "list_dir" or action.kind == "find_files":

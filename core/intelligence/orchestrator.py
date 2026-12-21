@@ -1371,6 +1371,32 @@ class AethronOrchestrator:
         })
         return res
 
+    def execute_windows_action(
+        self,
+        action_kind: str,
+        target: str,
+        *,
+        approved: bool = False,
+        launcher=None,
+        process_checker=None,
+        opener=None,
+    ):
+        """Execute a typed Windows app launch or browser open action (Phase 9.3)."""
+        from core.automation.windows_apps import launch_windows_app, open_url_in_default_browser
+
+        if action_kind == "open_browser":
+            res = open_url_in_default_browser(target, approved=approved, opener=opener)
+        else:
+            res = launch_windows_app(target, approved=approved, launcher=launcher, process_checker=process_checker)
+        self._cognitive_trace.append({
+            "kind": "windows_execution",
+            "action_kind": action_kind,
+            "target": target,
+            "status": res.status,
+            "verified": res.verified,
+        })
+        return res
+
     def __repr__(self) -> str:
         provider_name = self.provider.name if self.provider else "default"
         return f"AethronOrchestrator(provider={provider_name!r})"
