@@ -1258,6 +1258,78 @@ class AethronOrchestrator:
         except Exception:
             return False
 
+    def collaborate_with_jr(
+        self,
+        objective: str,
+        executor_fn,
+        *,
+        profile_ids: Optional[List[str]] = None,
+        max_specialists: int = 3,
+        available_capabilities: Optional[set] = None,
+        cancel_event=None,
+    ):
+        """Run bounded Parent–Jr. collaboration through the unified orchestrator (Phase 9.0)."""
+        from core.intelligence.jr_collaboration import ParentJrCollaborator
+
+        if getattr(self, "_jr_collaborator", None) is None:
+            self._jr_collaborator = ParentJrCollaborator(max_specialists=max_specialists)
+        res = self._jr_collaborator.collaborate(
+            objective,
+            executor_fn,
+            profile_ids=profile_ids,
+            available_capabilities=available_capabilities,
+            cancel_event=cancel_event,
+        )
+        self._cognitive_trace.append({
+            "kind": "jr_collaboration",
+            "collab_id": res.collab_id,
+            "profiles": list(res.selected_profiles),
+            "final_status": res.final_status,
+            "verified": res.verified,
+            "disagreements": len(res.disagreements),
+            "lessons": len(res.candidate_lessons),
+            "proposals": len(res.proposals),
+        })
+        return res
+
+    def perceive_unified(
+        self,
+        image_path,
+        question: str = "Describe what you see.",
+        *,
+        frame_bytes: Optional[bytes] = None,
+        frame_age_s: float = 0.0,
+        camera_available: bool = True,
+        camera_active: bool = True,
+        model: Optional[str] = None,
+        ocr_fn=None,
+        vision_fn=None,
+        on_stage=None,
+    ):
+        """Run unified Moondream + OCR perception through the orchestrator (Phase 9.0)."""
+        from core.vision.router import run_unified_perception
+
+        res = run_unified_perception(
+            image_path,
+            question,
+            frame_bytes=frame_bytes,
+            frame_age_s=frame_age_s,
+            camera_available=camera_available,
+            camera_active=camera_active,
+            model=model,
+            ocr_fn=ocr_fn,
+            vision_fn=vision_fn,
+            on_stage=on_stage,
+        )
+        self._cognitive_trace.append({
+            "kind": "unified_perception",
+            "status": res.status,
+            "verified": False,
+            "task_type": res.source_metadata.get("task_type"),
+            "frame_hash": res.source_metadata.get("frame_hash"),
+        })
+        return res
+
     def __repr__(self) -> str:
         provider_name = self.provider.name if self.provider else "default"
         return f"AethronOrchestrator(provider={provider_name!r})"
