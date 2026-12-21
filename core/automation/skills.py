@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from core.automation.browser import fetch_and_inspect_page, run_browser_action
 from core.automation.files import (
+    _is_within_root,
     execute_organize_files,
     preview_organize_files,
     read_document,
     search_files,
 )
+from pathlib import Path
 from core.automation.vision import (
     analyze_image,
     capture_webcam_snapshot,
@@ -231,10 +234,141 @@ class CameraCaptureSkill(Skill):
         )
 
 
+class BrowserInspectSkill(Skill):
+    name = "browser_inspect"
+    description = "Fetch a webpage read-only and extract title, text, links, buttons, and inputs."
+    permission_category = "read_only"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string"},
+            "timeout": {"type": "integer", "minimum": 2, "maximum": 30, "default": 12},
+        },
+        "required": ["url"],
+        "additionalProperties": False,
+    }
+
+    def validate_input(self, params: Dict[str, Any]) -> bool:
+        return isinstance(params, dict) and isinstance(params.get("url"), str) and bool(params["url"].strip())
+
+    def execute(self, params: Dict[str, Any]) -> SkillResult:
+        res = fetch_and_inspect_page(params["url"], timeout=int(params.get("timeout", 12)))
+        ok = res["status"] == "ok"
+        if not ok:
+            return SkillResult(
+                success=False,
+                output="",
+                error=res.get("error", f"Browser inspection failed: {res['status']}"),
+                data=res,
+                verified=False,
+            )
+        summary = (
+            f"Title: {res.get('title') or '(untitled)'}\n"
+            f"URL: {res.get('url')} (HTTP {res.get('status_code')})\n"
+            f"Links: {len(res.get('links', []))} | Buttons: {len(res.get('buttons', []))} | Inputs: {len(res.get('inputs', []))}\n"
+            f"Preview: {(res.get('text') or '')[:400]}"
+        )
+        return SkillResult(
+            success=True,
+            output=summary,
+            data=res,
+            verified=bool(res.get("verified", False)),
+            verification_details="Fetched and parsed HTML read-only via urllib + html.parser.",
+        )
+
+
+class BrowserActionSkill(Skill):
+    name = "browser_action"
+    description = "Perform a controlled browser action (navigate/click/type) via Playwright when installed."
+    permission_category = "system_change"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["navigate", "click", "type"]},
+            "url": {"type": "string"},
+            "selector": {"type": "string"},
+            "text": {"type": "string"},
+            "approved": {"type": "boolean", "default": False},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    }
+
+    def validate_input(self, params: Dict[str, Any]) -> bool:
+        return isinstance(params, dict) and params.get("action") in ("navigate", "click", "type")
+
+    def execute(self, params: Dict[str, Any]) -> SkillResult:
+        res = run_browser_action(
+            action=params["action"],
+            url=params.get("url"),
+            selector=params.get("selector"),
+            text=params.get("text"),
+            approved=bool(params.get("approved", False)),
+        )
+        ok = res["status"] == "ok"
+        return SkillResult(
+            success=ok,
+            output=f"Browser action '{params['action']}' succeeded at {res.get('url')}." if ok else "",
+            error=None if ok else res.get("error", f"Status={res['status']}"),
+            data=res,
+            verified=bool(res.get("verified", False)),
+            verification_details="Verified post-action page state via Playwright." if ok else f"Status={res['status']}",
+        )
+
+
+class ReportSaveSkill(Skill):
+    name = "report_save"
+    description = "Save a text or markdown report safely inside a specified directory."
+    permission_category = "system_change"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "root_dir": {"type": "string"},
+            "filename": {"type": "string"},
+            "content": {"type": "string"},
+            "overwrite": {"type": "boolean", "default": False},
+        },
+        "required": ["root_dir", "filename", "content"],
+        "additionalProperties": False,
+    }
+
+    def validate_input(self, params: Dict[str, Any]) -> bool:
+        return (
+            isinstance(params, dict)
+            and isinstance(params.get("root_dir"), str) and bool(params["root_dir"].strip())
+            and isinstance(params.get("filename"), str) and bool(params["filename"].strip())
+            and isinstance(params.get("content"), str)
+        )
+
+    def execute(self, params: Dict[str, Any]) -> SkillResult:
+        root = Path(params["root_dir"]).resolve()
+        target = (root / params["filename"]).resolve()
+        if not _is_within_root(root, target):
+            return SkillResult(success=False, output="", error="Target filename escapes root_dir.", verified=False)
+        if target.exists() and not bool(params.get("overwrite", False)):
+            return SkillResult(success=False, output="", error="Target file already exists and overwrite=False.", verified=False)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(params["content"], encoding="utf-8", newline="\n")
+            verified = target.is_file() and target.stat().st_size == len(params["content"].encode("utf-8"))
+            return SkillResult(
+                success=verified,
+                output=f"Saved report to {target} ({target.stat().st_size} bytes).",
+                data={"path": str(target), "size_bytes": target.stat().st_size},
+                verified=verified,
+                verification_details="Verified file written and byte size matched on disk.",
+            )
+        except Exception as exc:
+            return SkillResult(success=False, output="", error=str(exc), verified=False)
+
+
 AUTOMATION_SKILLS: List[Skill] = [
     FileSearchSkill(),
     DocumentReadSkill(),
     FileOrganizeSkill(),
     ScreenObserveSkill(),
     CameraCaptureSkill(),
+    BrowserInspectSkill(),
+    BrowserActionSkill(),
+    ReportSaveSkill(),
 ]
