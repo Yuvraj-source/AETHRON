@@ -140,6 +140,15 @@ class AethronOrchestrator:
             )
         return self._mission_executor
 
+    def get_agent_coordinator(self):
+        """Return a Master-supervised :class:`AgentCoordinator` sharing Core policy."""
+        from core.intelligence.agents import AgentCoordinator
+
+        return AgentCoordinator(
+            safety=self.safety,
+            registry=self._get_skill_registry(),
+        )
+
     # -- provider resolution ---------------------------------------------
 
     def _resolve_provider(self) -> AIProvider:

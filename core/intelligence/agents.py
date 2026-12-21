@@ -1,0 +1,449 @@
+"""Master Intelligence & Specialist Agent Coordination for AETHRON Core (Phase 4.6).
+
+AETHRON remains the single master intelligence and final decision-maker.
+Specialist roles (Researcher, Planner, Executor, Reviewer) are lightweight,
+policy-bound configurations over the existing :class:`AIProvider`,
+:class:`SkillRegistry`, and :class:`SafetyPolicy` — never independent
+heavyweight agents with self-granted permissions.
+
+Safety invariants:
+- No recursive agent spawning.
+- Agents inherit AETHRON's :class:`SafetyPolicy`; they cannot escalate permissions.
+- Hard limits on task count, concurrency, retries, timeouts, and cancellation.
+- Reviewer rejects weak/unsupported results; confident text is never marked verified.
+- No secrets or raw sensitive memory logged in coordinator trace records.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from dataclasses import dataclass, field
+from enum import Enum
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+
+from core.intelligence.safety import DEFAULT_SAFETY_POLICY, SafetyPolicy
+from core.intelligence.skills.registry import SkillRegistry
+
+
+class AgentRole(str, Enum):
+    """Supported specialist roles supervised by Master AETHRON."""
+
+    RESEARCHER = "researcher"
+    PLANNER = "planner"
+    EXECUTOR = "executor"
+    REVIEWER = "reviewer"
+
+
+@dataclass
+class AgentProfile:
+    """Lightweight configuration for a specialist role."""
+
+    role: AgentRole
+    description: str
+    allowed_permission_categories: Set[str] = field(default_factory=lambda: {"read_only"})
+    can_spawn_subagents: bool = False  # Enforced False to prevent recursive spawning.
+    default_timeout_seconds: float = 30.0
+    max_retries: int = 1
+    system_guidance: str = ""
+
+
+DEFAULT_AGENT_PROFILES: Dict[AgentRole, AgentProfile] = {
+    AgentRole.RESEARCHER: AgentProfile(
+        role=AgentRole.RESEARCHER,
+        description="Gathers information, sources, and citations (read-only).",
+        allowed_permission_categories={"read_only"},
+        system_guidance="Gather evidence and preserve source URLs. Never invent citations.",
+    ),
+    AgentRole.PLANNER: AgentProfile(
+        role=AgentRole.PLANNER,
+        description="Breaks objectives into structured, validated steps.",
+        allowed_permission_categories={"read_only"},
+        system_guidance="Produce concise, dependency-aware plans using registered skills only.",
+    ),
+    AgentRole.EXECUTOR: AgentProfile(
+        role=AgentRole.EXECUTOR,
+        description="Executes approved tasks through registered skills under SafetyPolicy.",
+        allowed_permission_categories={"read_only", "system_change"},
+        system_guidance="Execute only permitted, approved skills and report real outcomes.",
+    ),
+    AgentRole.REVIEWER: AgentProfile(
+        role=AgentRole.REVIEWER,
+        description="Evaluates results for completeness, evidence, risks, and conflicts.",
+        allowed_permission_categories={"read_only"},
+        system_guidance="Reject unsupported claims, missing evidence, or conflicting outputs.",
+    ),
+}
+
+
+@dataclass
+class AgentTask:
+    """Bounded unit of work delegated by Master AETHRON to a specialist role."""
+
+    task_id: str
+    role: AgentRole
+    objective: str
+    expected_output: str = ""
+    constraints: List[str] = field(default_factory=list)
+    skill_name: Optional[str] = None
+    skill_params: Dict[str, Any] = field(default_factory=dict)
+    depends_on: List[str] = field(default_factory=list)
+    requires_approval: bool = False
+    approved: bool = False
+    timeout_seconds: float = 30.0
+    max_retries: int = 1
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AgentResult:
+    """Normalized outcome returned by a specialist task."""
+
+    task_id: str
+    role: AgentRole
+    status: str  # completed | failed | blocked | timeout | cancelled | rejected | approval_required
+    output: str = ""
+    data: Dict[str, Any] = field(default_factory=dict)
+    verified: bool = False
+    error: Optional[str] = None
+    attempts: int = 1
+    duration_seconds: float = 0.0
+    conflicts_with: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "role": self.role.value,
+            "status": self.status,
+            "output": self.output[:1000],
+            "verified": self.verified,
+            "error": self.error,
+            "attempts": self.attempts,
+            "duration_seconds": round(self.duration_seconds, 4),
+            "conflicts_with": list(self.conflicts_with),
+        }
+
+
+@dataclass
+class CoordinationOutcome:
+    """Final synthesized outcome produced by Master AETHRON."""
+
+    status: str  # completed_verified | completed_unverified | partial | failed | cancelled | approval_required
+    summary: str
+    verified: bool
+    results: List[AgentResult]
+    conflicts: List[str] = field(default_factory=list)
+    review_issues: List[str] = field(default_factory=list)
+    trace: List[Dict[str, Any]] = field(default_factory=list)
+
+
+class AgentCoordinator:
+    """Master coordinator supervising bounded specialist agent execution."""
+
+    def __init__(
+        self,
+        *,
+        safety: Optional[SafetyPolicy] = None,
+        registry: Optional[SkillRegistry] = None,
+        profiles: Optional[Dict[AgentRole, AgentProfile]] = None,
+        max_tasks: int = 8,
+        max_workers: int = 3,
+        max_retries: int = 2,
+    ) -> None:
+        self.safety = safety or DEFAULT_SAFETY_POLICY
+        self.registry = registry
+        self.profiles: Dict[AgentRole, AgentProfile] = dict(DEFAULT_AGENT_PROFILES)
+        if profiles:
+            self.profiles.update(profiles)
+        # Hard-enforce no recursive spawning across all profiles.
+        for prof in self.profiles.values():
+            prof.can_spawn_subagents = False
+        self.max_tasks = max(1, int(max_tasks))
+        self.max_workers = max(1, int(max_workers))
+        self.max_retries = max(0, int(max_retries))
+        self._cancel_event = threading.Event()
+        self.trace_log: List[Dict[str, Any]] = []
+
+    def cancel(self) -> None:
+        """Signal cooperative cancellation for running/queued tasks."""
+        self._cancel_event.set()
+
+    def reset_cancellation(self) -> None:
+        self._cancel_event.clear()
+
+    def should_delegate(self, goal_type: str, step_count: int = 1) -> bool:
+        """Decide when multi-agent delegation adds value vs direct response."""
+        if goal_type in ("direct_question", "simple_command", "casual_conversation", "needs_clarification"):
+            return False
+        return goal_type in ("multi_step_goal", "research") or step_count >= 2
+
+    def _check_safety(self, task: AgentTask) -> Optional[str]:
+        """Return denial reason if task violates safety or approval policy."""
+        profile = self.profiles.get(task.role)
+        if profile is None:
+            return f"Unknown agent role: {task.role}"
+
+        if task.skill_name:
+            check = self.safety.validate_tool_execution(
+                task.skill_name,
+                user_approved=task.approved,
+                context=task.skill_params,
+            )
+            if not check.get("allowed", False):
+                return check.get("reason") or f"Action '{task.skill_name}' denied by SafetyPolicy."
+            if task.skill_name in self.safety.DESTRUCTIVE_ACTIONS or task.skill_name in self.safety.EXTERNAL_COMMUNICATION_ACTIONS:
+                if "system_change" not in profile.allowed_permission_categories:
+                    return f"Role '{task.role.value}' cannot execute modifying skill '{task.skill_name}'."
+                if not task.approved:
+                    return f"Explicit approval required for '{task.skill_name}'."
+
+        if task.requires_approval and not task.approved:
+            return f"Task '{task.task_id}' requires explicit user approval."
+        return None
+
+    def _record_trace(self, event: str, task_id: str, role: str, detail: str = "") -> None:
+        self.trace_log.append({
+            "event": event,
+            "task_id": task_id,
+            "role": role,
+            "detail": (detail or "")[:200],
+        })
+
+    def _run_single(
+        self,
+        task: AgentTask,
+        handler: Optional[Callable[[AgentTask], AgentResult]] = None,
+    ) -> AgentResult:
+        if self._cancel_event.is_set():
+            self._record_trace("cancelled", task.task_id, task.role.value)
+            return AgentResult(task_id=task.task_id, role=task.role, status="cancelled", error="Cancelled by user.")
+
+        denial = self._check_safety(task)
+        if denial is not None:
+            low = denial.lower()
+            status = "approval_required" if ("approval" in low or "confirm" in low) else "blocked"
+            self._record_trace(status, task.task_id, task.role.value, denial)
+            return AgentResult(task_id=task.task_id, role=task.role, status=status, error=denial, verified=False)
+
+        allowed_retries = min(max(0, int(task.max_retries)), self.max_retries)
+        # Never auto-retry destructive/approval-gated tasks.
+        if task.requires_approval or (
+            task.skill_name and task.skill_name in self.safety.DESTRUCTIVE_ACTIONS
+        ):
+            allowed_retries = 0
+
+        start = time.monotonic()
+        last_result: Optional[AgentResult] = None
+        for attempt in range(1, allowed_retries + 2):
+            if self._cancel_event.is_set():
+                return AgentResult(
+                    task_id=task.task_id,
+                    role=task.role,
+                    status="cancelled",
+                    error="Cancelled before retry.",
+                    attempts=attempt,
+                    duration_seconds=time.monotonic() - start,
+                )
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(self._invoke_task, task, handler)
+                    res = fut.result(timeout=max(0.05, float(task.timeout_seconds)))
+                res.attempts = attempt
+                res.duration_seconds = time.monotonic() - start
+                last_result = res
+                if res.status == "completed":
+                    self._record_trace("completed", task.task_id, task.role.value, f"verified={res.verified}")
+                    return res
+            except FutureTimeout:
+                last_result = AgentResult(
+                    task_id=task.task_id,
+                    role=task.role,
+                    status="timeout",
+                    error=f"Task timed out after {task.timeout_seconds}s.",
+                    attempts=attempt,
+                    duration_seconds=time.monotonic() - start,
+                )
+                self._record_trace("timeout", task.task_id, task.role.value)
+            except Exception as exc:
+                last_result = AgentResult(
+                    task_id=task.task_id,
+                    role=task.role,
+                    status="failed",
+                    error=str(exc),
+                    attempts=attempt,
+                    duration_seconds=time.monotonic() - start,
+                )
+                self._record_trace("failed", task.task_id, task.role.value, str(exc))
+
+        return last_result or AgentResult(task_id=task.task_id, role=task.role, status="failed", error="No result.")
+
+    def _invoke_task(
+        self,
+        task: AgentTask,
+        handler: Optional[Callable[[AgentTask], AgentResult]],
+    ) -> AgentResult:
+        if handler is not None:
+            return handler(task)
+        if task.skill_name and self.registry is not None:
+            sr = self.registry.execute(task.skill_name, task.skill_params)
+            if sr.success:
+                return AgentResult(
+                    task_id=task.task_id,
+                    role=task.role,
+                    status="completed",
+                    output=sr.output,
+                    data=dict(sr.data or {}) if isinstance(sr.data, dict) else {"value": sr.data},
+                    verified=bool(sr.verified),
+                )
+            return AgentResult(
+                task_id=task.task_id,
+                role=task.role,
+                status="failed",
+                output=sr.output,
+                error=sr.error or "Skill execution failed.",
+                verified=False,
+            )
+        return AgentResult(
+            task_id=task.task_id,
+            role=task.role,
+            status="blocked",
+            error="No handler or registered skill assigned to agent task.",
+            verified=False,
+        )
+
+    def detect_conflicts(self, results: Sequence[AgentResult]) -> List[str]:
+        """Detect contradictory claims across specialist results using shared keys."""
+        conflicts: List[str] = []
+        seen_claims: Dict[str, tuple[str, Any]] = {}
+        for res in results:
+            if res.status != "completed" or not isinstance(res.data, dict):
+                continue
+            claim_key = res.data.get("claim_key")
+            claim_val = res.data.get("claim_value")
+            if not claim_key or claim_val is None:
+                continue
+            if claim_key in seen_claims:
+                prev_id, prev_val = seen_claims[claim_key]
+                if prev_val != claim_val:
+                    msg = f"Conflict on '{claim_key}': {prev_id}={prev_val!r} vs {res.task_id}={claim_val!r}."
+                    conflicts.append(msg)
+                    res.conflicts_with.append(prev_id)
+            else:
+                seen_claims[claim_key] = (res.task_id, claim_val)
+        return conflicts
+
+    def review_results(self, results: Sequence[AgentResult]) -> List[str]:
+        """Reviewer check rejecting empty, unverified-when-required, or unsupported outputs."""
+        issues: List[str] = []
+        for res in results:
+            if res.status != "completed":
+                continue
+            if not (res.output or "").strip() and not res.data:
+                issues.append(f"Task '{res.task_id}' ({res.role.value}) returned empty output.")
+            if res.role == AgentRole.RESEARCHER and not res.data.get("sources"):
+                issues.append(f"Researcher task '{res.task_id}' lacks source citations.")
+        return issues
+
+    def execute_plan(
+        self,
+        tasks: Sequence[AgentTask],
+        *,
+        handlers: Optional[Dict[AgentRole, Callable[[AgentTask], AgentResult]]] = None,
+        parallel: bool = False,
+    ) -> CoordinationOutcome:
+        """Execute bounded specialist tasks sequentially or in parallel where safe."""
+        if len(tasks) > self.max_tasks:
+            return CoordinationOutcome(
+                status="failed",
+                summary=f"Task count ({len(tasks)}) exceeds coordinator limit ({self.max_tasks}).",
+                verified=False,
+                results=[],
+                trace=list(self.trace_log),
+            )
+
+        hmap = handlers or {}
+        results_by_id: Dict[str, AgentResult] = {}
+        ordered_results: List[AgentResult] = []
+
+        if parallel:
+            # Parallel execution only for tasks with no unmet dependencies.
+            ready = [t for t in tasks if not t.depends_on]
+            deferred = [t for t in tasks if t.depends_on]
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                futs = {
+                    pool.submit(self._run_single, t, hmap.get(t.role)): t
+                    for t in ready
+                }
+                for fut, task in futs.items():
+                    res = fut.result()
+                    results_by_id[task.task_id] = res
+                    ordered_results.append(res)
+            for task in deferred:
+                if any(
+                    results_by_id.get(dep) is None or results_by_id[dep].status != "completed"
+                    for dep in task.depends_on
+                ):
+                    res = AgentResult(
+                        task_id=task.task_id,
+                        role=task.role,
+                        status="blocked",
+                        error=f"Prerequisite(s) incomplete: {task.depends_on}",
+                        verified=False,
+                    )
+                else:
+                    res = self._run_single(task, hmap.get(task.role))
+                results_by_id[task.task_id] = res
+                ordered_results.append(res)
+        else:
+            for task in tasks:
+                if any(
+                    results_by_id.get(dep) is None or results_by_id[dep].status != "completed"
+                    for dep in task.depends_on
+                ):
+                    res = AgentResult(
+                        task_id=task.task_id,
+                        role=task.role,
+                        status="blocked",
+                        error=f"Prerequisite(s) incomplete: {task.depends_on}",
+                        verified=False,
+                    )
+                else:
+                    res = self._run_single(task, hmap.get(task.role))
+                results_by_id[task.task_id] = res
+                ordered_results.append(res)
+
+        conflicts = self.detect_conflicts(ordered_results)
+        review_issues = self.review_results(ordered_results)
+
+        statuses = [r.status for r in ordered_results]
+        completed = [r for r in ordered_results if r.status == "completed"]
+        verified_all = bool(completed) and len(completed) == len(ordered_results) and all(r.verified for r in completed) and not conflicts and not review_issues
+
+        if "cancelled" in statuses and not completed:
+            final_status = "cancelled"
+        elif "approval_required" in statuses and not completed:
+            final_status = "approval_required"
+        elif verified_all:
+            final_status = "completed_verified"
+        elif len(completed) == len(ordered_results) and ordered_results:
+            final_status = "completed_unverified"
+        elif completed:
+            final_status = "partial"
+        else:
+            final_status = "failed"
+
+        summary = (
+            f"Coordinated {len(ordered_results)} specialist task(s): "
+            f"{len(completed)} completed, {len(ordered_results) - len(completed)} incomplete/blocked | "
+            f"status={final_status} | conflicts={len(conflicts)} | review_issues={len(review_issues)}"
+        )
+        return CoordinationOutcome(
+            status=final_status,
+            summary=summary,
+            verified=verified_all,
+            results=ordered_results,
+            conflicts=conflicts,
+            review_issues=review_issues,
+            trace=list(self.trace_log),
+        )
