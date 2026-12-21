@@ -17,10 +17,34 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
+from core.testing.goal_contract import (
+    ExecutionContract,
+    validate_contract_before_execution,
+    verify_postconditions,
+)
+
 _WIN_PATH_RE = re.compile(r"([A-Za-z]:\\[^\s,;\"'?]+)")
 _URL_RE = re.compile(r"(https?://[^\s,;\"'>)]+)", re.IGNORECASE)
 _EXT_RE = re.compile(r"\b(pdf|txt|md|py|json|csv|png|jpg|jpeg|docx?|xlsx?)\b", re.IGNORECASE)
-_FOLDER_NAME_RE = re.compile(r"\bfolder\s+(?:named|called)\s+[\"']?([A-Za-z0-9_\-.]+)[\"']?", re.IGNORECASE)
+# General clause-level naming extraction (supports named / called / name it [as] / with name).
+_NAMING_CUE_RE = re.compile(r"\b(?:named|called|name\s+(?:it|this|the\s+\w+)(?:\s+as)?|with\s+(?:the\s+)?name)\b", re.IGNORECASE)
+_EXPLICIT_NAME_RE = re.compile(
+    r"\b(?:named|called|name\s+(?:it|this|the\s+\w+)(?:\s+as)?|with\s+(?:the\s+)?name)\s+[\"']?([A-Za-z0-9_\-.]+)[\"']?",
+    re.IGNORECASE,
+)
+
+
+def _extract_name_from_clause(clause: str) -> tuple[str, bool]:
+    """Return ``(extracted_name, had_naming_cue)`` from a single action clause."""
+    has_cue = bool(_NAMING_CUE_RE.search(clause or ""))
+    m = _EXPLICIT_NAME_RE.search(clause or "")
+    if not m:
+        return "", has_cue
+    val = m.group(1).strip().rstrip(".,;:")
+    # Reject dangling filler words when the user didn't supply an actual name.
+    if val.lower() in ("it", "as", "the", "a", "an", "and", "to", "in"):
+        return "", has_cue
+    return val, True
 
 _DOCX_CONTENT_TYPES = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -72,7 +96,7 @@ def verify_docx_container(path: Path) -> bool:
 
 @dataclass
 class ParsedLocalAction:
-    kind: str  # list_dir | find_files | open_browser | create_folder_and_docx | none
+    kind: str  # list_dir | find_files | open_browser | create_folder_and_docx | clarification_required | none
     target: str = ""
     extension: str = ""
     folder_name: str = ""
@@ -80,6 +104,7 @@ class ParsedLocalAction:
     filenames_only: bool = False
     requires_approval: bool = True
     scope_summary: str = ""
+    contract: Optional[ExecutionContract] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -106,10 +131,70 @@ def parse_local_task(task_description: str) -> ParsedLocalAction:
     if "create" in low and "folder" in low and ("word" in low or "docx" in low):
         m_p = _WIN_PATH_RE.search(text)
         base_dir = m_p.group(1).rstrip(".") if m_p else (str(Path.home() / "Desktop") if "desktop" in low else "")
-        m_fn = _FOLDER_NAME_RE.search(text)
-        folder_name = m_fn.group(1) if m_fn else "NewFolder"
         if base_dir:
-            doc_name = "AETHRON_Blank.docx"
+            # Split into folder clause and document clause so explicit names stay bound
+            # to the right artifact without relying on sentence-specific regexes.
+            split_m = re.search(r"\b(?:word\s+file|word\s+doc(?:ument)?|docx\s+file|docx)\b", text, re.IGNORECASE)
+            split_idx = split_m.start() if split_m else len(text)
+            folder_clause = text[:split_idx]
+            doc_clause = text[split_idx:]
+
+            explicit_folder, folder_cue = _extract_name_from_clause(folder_clause)
+            explicit_doc, doc_cue = _extract_name_from_clause(doc_clause)
+
+            explicit_params: Dict[str, Any] = {"target_location": base_dir}
+            defaults_used: Dict[str, Any] = {}
+            missing: List[str] = []
+
+            if explicit_folder:
+                folder_name = explicit_folder
+                explicit_params["folder_name"] = folder_name
+            elif folder_cue:
+                folder_name = ""
+                missing.append("folder_name")
+            else:
+                folder_name = "NewFolder"
+                defaults_used["folder_name"] = folder_name
+
+            if explicit_doc:
+                doc_name = explicit_doc if explicit_doc.lower().endswith(".docx") else f"{explicit_doc}.docx"
+                explicit_params["filename"] = doc_name
+            elif doc_cue:
+                doc_name = ""
+                missing.append("filename")
+            else:
+                doc_name = "AETHRON_Blank.docx"
+                defaults_used["filename"] = doc_name
+
+            postconds: List[Dict[str, Any]] = []
+            if folder_name and doc_name:
+                f_path = str((Path(base_dir) / folder_name).resolve())
+                d_path = str((Path(base_dir) / folder_name / doc_name).resolve())
+                postconds = [
+                    {"type": "dir_exists", "path": f_path},
+                    {"type": "docx_valid", "path": d_path},
+                    {"type": "expected_name", "path": d_path, "name": doc_name},
+                ]
+
+            contract = ExecutionContract(
+                original_goal=text,
+                action_kind="create_folder_and_docx",
+                target_location=base_dir,
+                explicit_parameters=explicit_params,
+                defaults_used=defaults_used,
+                missing_parameters=missing,
+                constraints=["no_overwrite_existing_file", "no_word_auto_launch"],
+                expected_postconditions=postconds,
+                actual_arguments={"target_location": base_dir, "folder_name": folder_name, "filename": doc_name},
+            )
+            if missing:
+                return ParsedLocalAction(
+                    kind="clarification_required",
+                    target=base_dir,
+                    requires_approval=False,
+                    scope_summary=f"Missing required name parameter(s): {', '.join(missing)}.",
+                    contract=contract,
+                )
             return ParsedLocalAction(
                 kind="create_folder_and_docx",
                 target=base_dir,
@@ -120,6 +205,7 @@ def parse_local_task(task_description: str) -> ParsedLocalAction:
                     f"Create folder '{folder_name}' inside {base_dir} and add blank Word file "
                     f"'{doc_name}' (no overwrite of existing files; Microsoft Word is NOT launched)."
                 ),
+                contract=contract,
             )
 
     # 2. Identify target directory (explicit Windows path or Downloads folder).
@@ -193,7 +279,14 @@ def execute_parsed_local_action(
             "output": f"Default web browser launch requested for {action.target}. Page load is NOT independently verified.",
         }
 
+    if action.kind == "list_dir" or action.kind == "find_files":
+        pass
+
     if action.kind == "create_folder_and_docx":
+        if action.contract is not None:
+            val_err = validate_contract_before_execution(action.contract)
+            if val_err:
+                return {"status": "failed", "verified": False, "tool": "filesystem_docx", "error": val_err}
         base = Path(action.target)
         if not base.exists() or not base.is_dir():
             return {"status": "failed", "verified": False, "tool": "filesystem_docx", "error": f"Base directory not found: {base}"}
@@ -221,25 +314,31 @@ def execute_parsed_local_action(
                 "output": f"Folder ready at {folder_path.resolve()}, but failed to create '{action.filename}': {exc}",
                 "error": str(exc),
             }
-        folder_ok = folder_path.is_dir()
-        doc_ok = verify_docx_container(doc_path)
-        if folder_ok and doc_ok:
+        # Goal-aware postcondition verification against the original contract.
+        if action.contract is not None:
+            pc_ok, mismatches = verify_postconditions(action.contract, docx_validator=verify_docx_container)
+        else:
+            pc_ok = folder_path.is_dir() and verify_docx_container(doc_path)
+            mismatches = [] if pc_ok else ["Post-creation verification failed for folder or DOCX container."]
+        if pc_ok:
             note = " (folder already existed; preserved)" if existed else ""
             return {
                 "status": "completed_verified",
                 "verified": True,
                 "tool": "filesystem_docx",
                 "output_path": str(doc_path.resolve()),
+                "contract": action.contract.to_dict() if action.contract else None,
                 "output": (
                     f"Created folder '{folder_path.resolve()}'{note} and valid blank Word document "
-                    f"'{doc_path.resolve()}' (OOXML container independently verified; Microsoft Word was NOT launched)."
+                    f"'{doc_path.resolve()}' (all goal postconditions independently verified; "
+                    f"Microsoft Word was NOT launched)."
                 ),
             }
         return {
-            "status": "partial" if folder_ok else "failed",
+            "status": "partial" if folder_path.is_dir() else "failed",
             "verified": False,
             "tool": "filesystem_docx",
-            "error": "Post-creation verification failed for folder or DOCX container.",
+            "error": "; ".join(mismatches),
         }
 
     folder = Path(action.target)

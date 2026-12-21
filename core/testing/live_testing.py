@@ -217,6 +217,20 @@ class LiveTestingSessionManager:
             # action, target, and scope — never persistent trust, never budget_exhausted!
             if mode in (MODE_NORMAL, MODE_COGNITIVE_LOOP, MODE_ADAPTIVE_INVESTIGATION):
                 parsed_action = parse_local_task(task)
+                if parsed_action.kind == "clarification_required":
+                    return LiveTestRecord(
+                        record_id=rid,
+                        task_description=task,
+                        timestamp=_now_iso(),
+                        execution_mode=mode,
+                        final_status=STATUS_BLOCKED,
+                        verification_status="clarification_required",
+                        strategy="goal_contract_validation",
+                        model_provider="local_os",
+                        output_text=parsed_action.scope_summary,
+                        errors=[parsed_action.scope_summary],
+                        latency_s=round(time.monotonic() - t0, 4),
+                    )
                 if parsed_action.kind != "none":
                     aid = f"apr_{uuid.uuid4().hex[:8]}"
                     pending = LiveTestRecord(
