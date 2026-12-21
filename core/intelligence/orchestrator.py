@@ -1330,6 +1330,47 @@ class AethronOrchestrator:
         })
         return res
 
+    def run_long_horizon_goal(
+        self,
+        goal_id: str,
+        objective: str,
+        steps,
+        *,
+        plan_version: int = 1,
+        checkpoint=None,
+        checkpoint_path=None,
+        replan_fn=None,
+        goal_verifier_fn=None,
+        approved_steps=None,
+        cancel_event=None,
+        limits=None,
+    ):
+        """Execute a dependent long-horizon goal with checkpoints & goal verification (Phase 9.1)."""
+        from core.intelligence.long_horizon import LongHorizonGoalRunner
+
+        res = LongHorizonGoalRunner(limits=limits).run(
+            goal_id,
+            objective,
+            steps,
+            plan_version=plan_version,
+            checkpoint=checkpoint,
+            checkpoint_path=checkpoint_path,
+            replan_fn=replan_fn,
+            goal_verifier_fn=goal_verifier_fn,
+            approved_steps=approved_steps,
+            cancel_event=cancel_event,
+        )
+        self._cognitive_trace.append({
+            "kind": "long_horizon_goal",
+            "goal_id": res.goal_id,
+            "plan_version": res.plan_version,
+            "final_status": res.final_status,
+            "goal_verified": res.goal_verified,
+            "revisions_made": res.revisions_made,
+            "recoveries_used": res.recoveries_used,
+        })
+        return res
+
     def __repr__(self) -> str:
         provider_name = self.provider.name if self.provider else "default"
         return f"AethronOrchestrator(provider={provider_name!r})"
