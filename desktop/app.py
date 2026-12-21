@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from desktop.camera_panel import CameraVisionPanel
 from desktop.intelligence_panel import IntelligencePanel
+from desktop.live_testing_panel import LiveTestingPanel
 from desktop.controller import (
     DesktopController,
     DesktopEvent,
@@ -231,6 +232,7 @@ class AethronDesktopApp:
             ("intelligence", "◇", "Intel"),
             ("voice", "◉", "Voice"),
             ("camera", "◫", "Camera"),
+            ("testing", "🧪", "Test"),
             ("settings", "⚙", "Settings"),
         ):
             self._build_nav_item(key, icon, caption)
@@ -277,6 +279,12 @@ class AethronDesktopApp:
             store_error=self.controller.goal_store_error,
         )
         self._views["intelligence"] = self.intelligence_panel
+        self.live_testing_panel = LiveTestingPanel(
+            self.view_host,
+            self.palette,
+            self.controller.orchestrator,
+        )
+        self._views["testing"] = self.live_testing_panel
         self._build_settings_view()
         self._select_view("chat")
 
