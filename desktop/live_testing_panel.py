@@ -73,6 +73,10 @@ class LiveTestingPanel(tk.Frame):
         self.run_btn.pack(side="left", padx=4)
         self.cancel_btn = tk.Button(controls, text="Cancel", command=self._on_cancel, bg=p.bg_root, fg=p.text_primary, relief="flat", padx=10, pady=4, state="disabled")
         self.cancel_btn.pack(side="left", padx=4)
+        self.approve_btn = tk.Button(controls, text="Approve & Run", command=self._on_approve, bg=p.accent, fg="#000000", relief="flat", padx=10, pady=4, state="disabled")
+        self.approve_btn.pack(side="left", padx=(12, 4))
+        self.deny_btn = tk.Button(controls, text="Deny", command=self._on_deny, bg=p.bg_root, fg=p.text_secondary, relief="flat", padx=10, pady=4, state="disabled")
+        self.deny_btn.pack(side="left", padx=2)
 
         self.export_md_btn = tk.Button(controls, text="Export MD", command=lambda: self._on_export("md"), bg=p.bg_root, fg=p.text_secondary, relief="flat", padx=10, pady=4)
         self.export_md_btn.pack(side="right", padx=2)
@@ -116,11 +120,34 @@ class LiveTestingPanel(tk.Frame):
             self._cancel_event.set()
             self.status_lbl.configure(text="⚠ Cancelling…")
 
+    def _on_approve(self) -> None:
+        if not self._last_record or not self._last_record.approval_id:
+            return
+        aid = self._last_record.approval_id
+        self.approve_btn.configure(state="disabled")
+        self.deny_btn.configure(state="disabled")
+        self.status_lbl.configure(text="↻ Executing approved action…")
+
+        def _worker() -> None:
+            rec = self.manager.approve_and_resume(aid)
+            self.after(0, lambda: self._display_record(rec))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_deny(self) -> None:
+        if not self._last_record or not self._last_record.approval_id:
+            return
+        rec = self.manager.deny_pending_approval(self._last_record.approval_id)
+        self._display_record(rec)
+
     def _display_record(self, rec: LiveTestRecord) -> None:
         self._last_record = rec
         self.run_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
         self.save_btn.configure(state="normal")
+        has_apr = bool(rec.approval_id)
+        self.approve_btn.configure(state="normal" if has_apr else "disabled")
+        self.deny_btn.configure(state="normal" if has_apr else "disabled")
         self.status_lbl.configure(text=f"● {rec.final_status} | {rec.verification_status}")
         self.trace_text.delete("1.0", "end")
         lines = [

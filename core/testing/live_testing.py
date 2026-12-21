@@ -41,6 +41,11 @@ from core.intelligence.cognitive_loop import (
     OUTCOME_PARTIALLY_COMPLETED,
 )
 from core.intelligence.evidence_investigation import ManagedHypothesis
+from core.testing.safe_task_tools import (
+    ParsedLocalAction,
+    execute_parsed_local_action,
+    parse_local_task,
+)
 from core.vision.grounding import (
     STATUS_BLOCKED_MISSING_VISUAL_EVIDENCE,
     enforce_visual_evidence_gate,
@@ -95,6 +100,8 @@ class LiveTestRecord:
     output_text: str = ""
     observed_outcome: str = ""
     user_notes: str = ""
+    approval_id: str = ""
+    approval_scope: str = ""
     trace: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -113,6 +120,7 @@ class LiveTestingSessionManager:
         self.orchestrator = orchestrator
         self.records_path = Path(records_path) if records_path else Path("data") / "live_testing_records.json"
         self._records: List[LiveTestRecord] = []
+        self._pending_approvals: Dict[str, tuple[LiveTestRecord, ParsedLocalAction]] = {}
         self._lock = threading.Lock()
         self._load_existing()
 
@@ -203,6 +211,37 @@ class LiveTestingSessionManager:
                     errors=[gate.error_detail],
                     latency_s=round(time.monotonic() - t0, 4),
                 )
+
+            # Phase 9.1.2: Real safe local filesystem & browser-launch tasks ALWAYS
+            # require explicit, single-use user approval bound to this exact task ID,
+            # action, target, and scope — never persistent trust, never budget_exhausted!
+            if mode in (MODE_NORMAL, MODE_COGNITIVE_LOOP, MODE_ADAPTIVE_INVESTIGATION):
+                parsed_action = parse_local_task(task)
+                if parsed_action.kind != "none":
+                    aid = f"apr_{uuid.uuid4().hex[:8]}"
+                    pending = LiveTestRecord(
+                        record_id=rid,
+                        task_description=task,
+                        timestamp=_now_iso(),
+                        execution_mode=mode,
+                        final_status=STATUS_BLOCKED,
+                        verification_status="approval_required",
+                        strategy=f"explicit_approval_gate:{parsed_action.kind}",
+                        model_provider="local_os",
+                        output_text=(
+                            f"Explicit user approval required before executing this action.\n"
+                            f"Action: {parsed_action.kind}\n"
+                            f"Target: {parsed_action.target}\n"
+                            f"Scope:  {parsed_action.scope_summary}\n"
+                            f"Click 'Approve & Run' to execute THIS action once, or 'Deny' to cancel."
+                        ),
+                        approval_id=aid,
+                        approval_scope=parsed_action.scope_summary,
+                        latency_s=round(time.monotonic() - t0, 4),
+                    )
+                    with self._lock:
+                        self._pending_approvals[aid] = (pending, parsed_action)
+                    return pending
 
             if mode == MODE_NORMAL:
                 reply = str(self.orchestrator.process(task))
@@ -338,6 +377,79 @@ class LiveTestingSessionManager:
                 errors=[str(exc)],
                 latency_s=round(time.monotonic() - t0, 4),
             )
+
+    def approve_and_resume(self, approval_id: str, *, browser_opener=None) -> LiveTestRecord:
+        """Consume a single-use approval and execute ONLY its bound action/target."""
+        with self._lock:
+            entry = self._pending_approvals.pop(approval_id, None)
+        if entry is None:
+            return LiveTestRecord(
+                record_id=f"lt_{uuid.uuid4().hex[:8]}",
+                task_description="",
+                timestamp=_now_iso(),
+                execution_mode="approval_resume",
+                final_status=STATUS_BLOCKED,
+                verification_status="approval_required",
+                errors=["Approval token is missing, expired, or already used. Every action requires fresh approval."],
+            )
+        pending, action = entry
+        t0 = time.monotonic()
+        raw = execute_parsed_local_action(action, approved=True, browser_opener=browser_opener)
+        st = raw.get("status", "failed")
+        verified = bool(raw.get("verified", False))
+        if st in ("completed_verified", "no_results") and verified:
+            final_st = STATUS_COMPLETED_VERIFIED
+            ver_st = "independently_verified" if st == "completed_verified" else "no_results_verified"
+        elif st == "completed_unverified":
+            final_st = STATUS_COMPLETED_UNVERIFIED
+            ver_st = "launched_unverified"
+        else:
+            final_st = STATUS_FAILED
+            ver_st = st
+        tool_name = str(raw.get("tool", ""))
+        return LiveTestRecord(
+            record_id=pending.record_id,
+            task_description=pending.task_description,
+            timestamp=_now_iso(),
+            execution_mode=pending.execution_mode,
+            final_status=final_st,
+            verification_status=ver_st,
+            strategy=f"approved_exec:{action.kind}",
+            model_provider="local_os",
+            tools_invoked=[tool_name] if tool_name else [],
+            output_text=str(raw.get("output") or raw.get("error") or ""),
+            errors=[str(raw["error"])] if raw.get("error") else [],
+            latency_s=round(time.monotonic() - t0, 4),
+            trace=[{"event": "approved_by_user", "approval_id": approval_id, "target": action.target, "kind": action.kind}],
+        )
+
+    def deny_pending_approval(self, approval_id: str) -> LiveTestRecord:
+        """Consume and deny a pending approval without executing any tool."""
+        with self._lock:
+            entry = self._pending_approvals.pop(approval_id, None)
+        if entry is None:
+            return LiveTestRecord(
+                record_id=f"lt_{uuid.uuid4().hex[:8]}",
+                task_description="",
+                timestamp=_now_iso(),
+                execution_mode="approval_resume",
+                final_status=STATUS_BLOCKED,
+                verification_status="denied_by_user",
+                output_text="No matching pending approval (already handled or expired).",
+            )
+        pending, action = entry
+        return LiveTestRecord(
+            record_id=pending.record_id,
+            task_description=pending.task_description,
+            timestamp=_now_iso(),
+            execution_mode=pending.execution_mode,
+            final_status=STATUS_BLOCKED,
+            verification_status="denied_by_user",
+            strategy=f"denied:{action.kind}",
+            model_provider="local_os",
+            output_text=f"Denied by user. Action '{action.kind}' on '{action.target}' was NOT executed.",
+            trace=[{"event": "denied_by_user", "approval_id": approval_id, "target": action.target}],
+        )
 
     def save_record(self, record: LiveTestRecord, *, observed_outcome: str = "", user_notes: str = "") -> LiveTestRecord:
         record.observed_outcome = observed_outcome
