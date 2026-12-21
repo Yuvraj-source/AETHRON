@@ -121,6 +121,7 @@ class VisionInferenceResult:
     retained: bool = False
     verified: bool = False  # Hard invariant: vision interpretation is never verified ground truth.
     error: Optional[str] = None
+    raw_output: str = ""
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_visual_observation(self) -> VisualObservation:
@@ -155,8 +156,62 @@ class VisionInferenceResult:
             "retained": self.retained,
             "verified": False,
             "error": self.error,
+            "raw_output": self.raw_output,
             "timestamp": self.timestamp,
         }
+
+
+_COORDS_REQUEST_RE = re.compile(r"\b(?:bounding\s*box|bbox|coordinates?|coords|locate\s+exact)\b", re.IGNORECASE)
+_NUMERIC_ONLY_RE = re.compile(
+    r"^[\s\[\]\(\)\{\},;:+\-0-9.eE]+$"
+)
+_TERSE_READ_RE = re.compile(r"^\s*(?:read|check|scan|show|analyze|see)(?:\s+(?:the|this|my))?\s*(?:image|picture|photo|frame|camera|view)?\s*[.?!]*\s*$", re.IGNORECASE)
+
+
+def normalize_vqa_prompt(question: str) -> str:
+    """Wrap terse imperatives so compact vision models stay in natural-language VQA mode."""
+    q = (question or "").strip()
+    if not q:
+        return "Describe what is clearly visible in this image in plain English sentences."
+    if _COORDS_REQUEST_RE.search(q):
+        return q
+    if _TERSE_READ_RE.match(q):
+        return (
+            "Describe what is clearly visible in this image in plain English sentences, "
+            f"naming any objects and readable text. User request: {q}"
+        )
+    return q
+
+
+def validate_vision_response(raw_text: str, *, question: str = "") -> Optional[str]:
+    """Validate that a vision response is usable natural language for the task.
+
+    Returns an error string if invalid, else ``None``.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return "Vision model returned an empty response."
+    allow_coords = bool(_COORDS_REQUEST_RE.search(question or ""))
+    # Try JSON array of numbers (e.g. [0.0, 0.13, 0.39, 0.87]).
+    if not allow_coords:
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list) and parsed and all(isinstance(x, (int, float)) for x in parsed):
+                    return (
+                        f"Vision model returned numeric coordinates ({text}) instead of a "
+                        "natural-language description."
+                    )
+            except ValueError:
+                pass
+        if _NUMERIC_ONLY_RE.match(text):
+            return (
+                f"Vision model returned numeric-only output ({text}) instead of a "
+                "natural-language description."
+            )
+    if not re.search(r"[A-Za-z0-9]", text):
+        return "Vision model returned a malformed non-alphanumeric response."
+    return None
 
 
 def _parse_model_output(raw_text: str) -> Dict[str, Any]:
@@ -287,7 +342,7 @@ def run_vision_inference(
 
         img_bytes = path.read_bytes()
         call_fn = transport or _default_ollama_vision_call
-        effective_prompt = question.strip()
+        effective_prompt = normalize_vqa_prompt(question)
         ocr_ctx = ""
         if ocr_result is not None and hasattr(ocr_result, "to_prompt_context"):
             ocr_ctx = ocr_result.to_prompt_context()
@@ -305,14 +360,16 @@ def run_vision_inference(
                 error=f"Vision model request failed: {exc}",
             )
 
-        if not (raw_text or "").strip():
+        validation_err = validate_vision_response(raw_text, question=question)
+        if validation_err:
             return VisionInferenceResult(
                 status="failed",
                 question=question,
                 model=chosen_model,
                 image_source=image_source,
                 retained=retained,
-                error="Vision model returned an empty response.",
+                raw_output=raw_text or "",
+                error=validation_err,
             )
 
         parsed = _parse_model_output(raw_text)
@@ -337,6 +394,7 @@ def run_vision_inference(
             image_source=image_source,
             retained=retained,
             verified=False,
+            raw_output=raw_text,
         )
     finally:
         if delete_after and path.is_file():
