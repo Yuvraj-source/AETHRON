@@ -64,6 +64,10 @@ Rules:
 - When assigning "skill_name", "input_params" must match that skill's schema.
 - Use "depends_on" as 1-based step position integers (e.g. [1] means step
   depends on step 1). Never create self-dependencies or cycles.
+- For web research goals, create a focused "web_research" step with a clean
+  "question" parameter. Do NOT add "memory_recall" steps to analyze,
+  summarize, or cite results from a "web_research" step — AETHRON already
+  preserves and reports retrieved research evidence and citations automatically.
 - Do not claim that research, communication, or other actions have already
   happened.
 - Do not create steps that execute arbitrary code or shell commands.
@@ -302,6 +306,19 @@ def _parse_and_validate_plan(
     normalized_deps = validate_dependencies(clean_steps)
     for idx, deps in enumerate(normalized_deps):
         clean_steps[idx]["depends_on"] = deps
+
+    # Flag redundant memory_recall steps that try to re-read web_research output.
+    from core.missions.adaptive import is_redundant_research_memory_step
+
+    has_research = any(s.get("skill_name") == "web_research" for s in clean_steps)
+    if has_research:
+        for idx, s in enumerate(clean_steps, start=1):
+            if is_redundant_research_memory_step(s):
+                warnings.append(
+                    f"Step {idx} ({s['title']!r}) uses memory_recall to analyze "
+                    "or cite research output; executor will skip redundant work "
+                    "and preserve web_research results directly."
+                )
 
     return {
         "needs_clarification": False,

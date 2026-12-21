@@ -21,6 +21,7 @@ from core.intelligence.skills.base import (
 )
 from core.intelligence.skills.builtin import register_builtin_skills
 from core.intelligence.skills.registry import SkillRegistry
+from core.missions.adaptive import AdaptiveCoordinator, StepOutcome
 from core.missions.mission_engine import MissionEngine
 from core.missions.mission_store import (
     MISSION_STATUSES,
@@ -152,6 +153,12 @@ def _extract_params(skill_name: str, step_title: str,
         return {}
     if skill_name == "web_research":
         question = (step_description or step_title or "").strip()
+        question = re.sub(
+            r"^\s*use\s+(?:the\s+)?web_research(?:\s+skill)?\s+to\s+",
+            "",
+            question,
+            flags=re.IGNORECASE,
+        ).strip()
         if question:
             return {"question": question}
         return {}
@@ -173,6 +180,8 @@ class MissionExecutor:
         safety: Optional[SafetyPolicy] = None,
         registry: Optional[SkillRegistry] = None,
         provider: Optional[Any] = None,
+        adaptive_coordinator: Optional[AdaptiveCoordinator] = None,
+        enable_adaptive: bool = True,
     ) -> None:
         self.engine = engine or MissionEngine()
         self.safety = safety or DEFAULT_SAFETY_POLICY
@@ -180,6 +189,9 @@ class MissionExecutor:
             registry if registry is not None else register_builtin_skills()
         )
         self.provider = provider
+        self.adaptive = adaptive_coordinator or AdaptiveCoordinator()
+        self.enable_adaptive = bool(enable_adaptive)
+        self._last_outcome: Dict[str, StepOutcome] = {}
 
     # -- public execution API ---------------------------------------------
 
@@ -728,13 +740,85 @@ class MissionExecutor:
             "Mission requires approval before execution.",
         )
 
+    def append_dynamic_step(
+        self,
+        mission_id: str,
+        raw_step: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Validate and persist a dynamically proposed step into ``mission_steps``."""
+        import uuid as _uuid
+        from core.missions.mission_store import now as _store_now
+
+        mission = self.engine.get(mission_id)
+        if not mission:
+            return {"error": f"Mission {mission_id} not found."}
+        if mission["status"] in ("cancelled", "paused"):
+            return {"error": f"Cannot add step to {mission['status']} mission."}
+        if self.adaptive.remaining_dynamic_steps(mission_id) <= 0:
+            return {"error": "Dynamic step budget exhausted."}
+
+        validated, err = self.adaptive.validate_proposed_step(
+            raw_step, self.registry, safety=self.safety, mission_id=mission_id
+        )
+        if validated is None:
+            self.engine.record_event(
+                mission_id, "dynamic_step_rejected", actor="core",
+                detail={"reason": err},
+            )
+            return {"error": err}
+
+        existing = mission.get("steps", [])
+        next_pos = max((s["position"] for s in existing), default=0) + 1
+        step_id = str(_uuid.uuid4())
+        deps = validated.get("depends_on") or []
+        valid_deps = [d for d in deps if isinstance(d, int) and 1 <= d < next_pos]
+        ts = _store_now()
+
+        with self.engine.store.connect() as db:
+            db.execute(
+                """
+                INSERT INTO mission_steps
+                (id, mission_id, position, title, description, status,
+                 requires_approval, skill_name, input_params, depends_on,
+                 is_optional, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    step_id, mission_id, next_pos,
+                    validated["title"], validated["description"],
+                    int(bool(validated["requires_approval"])),
+                    validated["skill_name"],
+                    json.dumps(validated["input_params"]),
+                    json.dumps(valid_deps) if valid_deps else None,
+                    int(bool(validated["is_optional"])),
+                    ts,
+                ),
+            )
+            if validated["requires_approval"]:
+                db.execute(
+                    "UPDATE missions SET requires_approval = 1, updated_at = ? WHERE id = ?",
+                    (ts, mission_id),
+                )
+
+        self.adaptive.record_dynamic_step(mission_id)
+        self.engine.record_event(
+            mission_id, "dynamic_step_added", step_id=step_id, actor="core",
+            detail={
+                "position": next_pos,
+                "title": validated["title"],
+                "skill_name": validated["skill_name"],
+                "requires_approval": validated["requires_approval"],
+            },
+        )
+        return {"status": "added", "step_id": step_id, "position": next_pos, "step": validated}
+
     def execute_mission(self, mission_id: str,
                         max_steps: Optional[int] = None) -> Dict[str, Any]:
-        """Execute all pending steps for ``mission_id``.
+        """Execute ready steps for ``mission_id`` with adaptive orchestration.
 
         Stops when all steps are complete, approval is required, the mission
-        is paused/cancelled/blocked/failed, an error occurs, or ``max_steps``
-        is reached.
+        is paused/cancelled/blocked/failed, budget/loop limits are reached, an
+        error occurs, or ``max_steps`` is reached.
         """
         stop_statuses = {
             "error",
@@ -747,9 +831,15 @@ class MissionExecutor:
             "cancelled",
             "failed",
         }
+        self.adaptive.start_tracking(mission_id)
         mission = self.engine.get(mission_id)
         total_steps = len(mission.get("steps", [])) if mission else 0
-        safety_cap = max(20, total_steps * (MAX_STEP_RETRIES + 3) + 5)
+        safety_cap = max(
+            20,
+            (total_steps + self.adaptive.budget.max_dynamic_steps)
+            * (MAX_STEP_RETRIES + 3)
+            + 5,
+        )
 
         steps_executed = 0
         iterations = 0
@@ -770,6 +860,70 @@ class MissionExecutor:
                     "steps_executed": steps_executed,
                 }
 
+            # Adaptive check before picking the next step (never runs on
+            # cancelled/paused missions; deduplicates redundant calls & checks
+            # execution budgets / failure loops).
+            if self.enable_adaptive:
+                cur_mission = self.engine.get(mission_id)
+                if cur_mission and cur_mission["status"] in ("running", "planned"):
+                    ready = self.engine.get_ready_steps(mission_id)
+                    last_out = self._last_outcome.get(mission_id)
+                    decision = self.adaptive.decide_next(
+                        cur_mission,
+                        last_out,
+                        ready,
+                        self.registry,
+                        safety=self.safety,
+                        provider=self.provider,
+                    )
+                    if decision.action != "continue":
+                        self.engine.record_event(
+                            mission_id, "adaptive_decision", actor="core",
+                            detail=decision.to_dict(),
+                        )
+                    if decision.action == "skip_redundant" and decision.target_step_id:
+                        self.engine.skip_step(decision.target_step_id, reason=decision.reason)
+                        self.engine.record_event(
+                            mission_id, "step_result_reused",
+                            step_id=decision.target_step_id, actor="core",
+                            detail={"reason": decision.reason},
+                        )
+                        iterations += 1
+                        continue
+                    if decision.action == "add_step" and decision.proposed_step:
+                        added = self.append_dynamic_step(mission_id, decision.proposed_step)
+                        if "error" not in added:
+                            iterations += 1
+                            continue
+                    if decision.action == "stop_blocked":
+                        completed_cnt = len(
+                            self.engine.get_steps_by_status(mission_id, "completed")
+                        )
+                        final_st = "partial_success" if completed_cnt else "blocked"
+                        report = self.format_final_report(
+                            mission_id,
+                            override_status=final_st,
+                            override_outcome=final_st,
+                        )
+                        self.engine.finalize_mission(
+                            mission_id, status=final_st, outcome=final_st,
+                            report=report, error=decision.reason,
+                        )
+                        self.engine.record_event(
+                            mission_id,
+                            "loop_detected" if "loop" in decision.reason.lower() or "repeated" in decision.reason.lower() else "adaptive_budget_exhausted",
+                            actor="core",
+                            detail={"reason": decision.reason},
+                        )
+                        return {
+                            "status": final_st,
+                            "outcome": final_st,
+                            "reason": "adaptive_stopped",
+                            "message": decision.reason,
+                            "report": report,
+                            "steps_executed": steps_executed,
+                        }
+
             result = self.execute_next_step(mission_id)
             iterations += 1
             status = result.get("status")
@@ -785,6 +939,33 @@ class MissionExecutor:
                 if mission_state in {
                     "completed", "partial_success", "failed", "blocked", "cancelled"
                 }:
+                    # Before finalizing a completed mission, give the adaptive
+                    # coordinator one bounded chance to inspect the last actual
+                    # result and append a validated follow-up step if needed.
+                    if (
+                        mission_state == "completed"
+                        and self.enable_adaptive
+                        and self.adaptive.enable_provider_decisions
+                        and self.provider is not None
+                        and self.adaptive.remaining_dynamic_steps(mission_id) > 0
+                    ):
+                        cur_m = self.engine.get(mission_id)
+                        last_out = self._last_outcome.get(mission_id)
+                        if cur_m and last_out is not None:
+                            follow = self.adaptive.decide_next(
+                                cur_m, last_out, [], self.registry,
+                                safety=self.safety, provider=self.provider,
+                            )
+                            self.engine.record_event(
+                                mission_id, "adaptive_decision", actor="core",
+                                detail=follow.to_dict(),
+                            )
+                            if follow.action == "add_step" and follow.proposed_step:
+                                self.engine.set_mission_status(mission_id, "running")
+                                added = self.append_dynamic_step(mission_id, follow.proposed_step)
+                                if "error" not in added:
+                                    continue
+                                self.engine.set_mission_status(mission_id, "completed")
                     report = self.format_final_report(mission_id)
                     outcome = (
                         self.engine.get(mission_id) or {}
@@ -1014,6 +1195,35 @@ class MissionExecutor:
 
         # Execute the skill.
         result = self._run_skill(skill_name, params)
+
+        # Record structured outcome for result-aware adaptive decisions.
+        data_dict = result.data if isinstance(result.data, dict) else {}
+        outcome_record = StepOutcome(
+            step_id=step_id,
+            position=position,
+            title=prepared.get("title", ""),
+            skill_name=skill_name,
+            params=dict(params),
+            status=(
+                "completed"
+                if (result.success and result.verified)
+                else ("verification_failed" if result.success else "failed")
+            ),
+            verification_outcome=(
+                "verified"
+                if (result.success and result.verified)
+                else ("unverified" if result.success else (result.error_category or "failed"))
+            ),
+            error=result.error,
+            error_category=result.error_category,
+            output=result.output or "",
+            data=result.data,
+            metadata=dict(result.metadata or {}),
+            confidence=data_dict.get("confidence") or (result.metadata or {}).get("confidence"),
+            limitations=list(data_dict.get("limitations") or []),
+        )
+        self._last_outcome[mission_id] = outcome_record
+        self.adaptive.record_outcome(mission_id, outcome_record)
 
         # Successful execution and successful verification are distinct:
         # a step is only completed when both are true.
