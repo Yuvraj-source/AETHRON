@@ -30,6 +30,11 @@ from core.automation.vision import check_vision_capabilities
 from core.vision.camera import _discover_windows_camera_names, discover_cameras
 from core.vision.inference import run_vision_inference
 from core.vision.ocr import extract_text_from_image, is_text_or_label_question
+from core.vision.world_bridge import (
+    compare_observations,
+    sync_observation_to_world_model,
+    to_structured_observation,
+)
 
 FONT_FAMILY = "Segoe UI"
 
@@ -87,6 +92,8 @@ class CameraSessionController:
         self._latest_png: Optional[bytes] = None
         self._captured_png: Optional[bytes] = None
         self._cached_ocr: Any = None
+        self._last_observation: Any = None
+        self._prev_observation: Any = None
         self.camera_running = False
         self.inferencing = False
         self._selected_model: Optional[str] = None
@@ -196,6 +203,18 @@ class CameraSessionController:
                 return None
             self._captured_png = self._latest_png
             return self._captured_png
+
+    def save_last_observation(self, world_model: Any) -> Dict[str, Any]:
+        with self._lock:
+            obs = self._last_observation
+        return sync_observation_to_world_model(world_model, obs)
+
+    def compare_last_observations(self) -> str:
+        with self._lock:
+            prev, curr = self._prev_observation, self._last_observation
+        if prev is None or curr is None:
+            return "Need at least two observations in this session to compare."
+        return compare_observations(prev, curr).to_summary()
 
     def clear_captured(self) -> None:
         with self._lock:
@@ -338,6 +357,13 @@ class CameraSessionController:
                     delete_after=True,
                 )
 
+            if getattr(res, "status", None) == "ok":
+                obs = to_structured_observation(res, ocr_result=cached_ocr, source_override="webcam")
+                if obs is not None:
+                    with self._lock:
+                        self._prev_observation = self._last_observation
+                        self._last_observation = obs
+
             elapsed = round(time.monotonic() - t0, 2)
             self._emit_result({
                 "status": getattr(res, "status", "failed"),
@@ -447,7 +473,14 @@ class CameraVisionPanel(tk.Frame):
         self.btn_ask.pack(fill="x", padx=16, pady=(0, 6))
 
         self.btn_ocr = tk.Button(right, text="Read Text / OCR", bg=p.bg_elevated, fg=p.text_primary, bd=0, padx=14, pady=7, cursor="hand2", font=(FONT_FAMILY, 9), command=self._on_ocr)
-        self.btn_ocr.pack(fill="x", padx=16, pady=(0, 10))
+        self.btn_ocr.pack(fill="x", padx=16, pady=(0, 6))
+
+        wm_row = tk.Frame(right, bg=p.bg_card)
+        wm_row.pack(fill="x", padx=16, pady=(0, 10))
+        self.btn_save_wm = tk.Button(wm_row, text="Save to World Model", bg=p.bg_elevated, fg=p.text_secondary, bd=0, padx=8, pady=5, cursor="hand2", font=(FONT_FAMILY, 8), command=self._on_save_world)
+        self.btn_save_wm.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_compare = tk.Button(wm_row, text="Compare Previous", bg=p.bg_elevated, fg=p.text_secondary, bd=0, padx=8, pady=5, cursor="hand2", font=(FONT_FAMILY, 8), command=self._on_compare)
+        self.btn_compare.pack(side="left", fill="x", expand=True, padx=(4, 0))
 
         for sample in SAMPLE_QUESTIONS[:4]:
             tk.Button(
@@ -534,6 +567,18 @@ class CameraVisionPanel(tk.Frame):
         self.btn_ocr.configure(state="disabled", text="Reading text…")
         self.meta_lbl.configure(text="Status: Running local OCR…")
         self.cam_ctrl.read_text_ocr()
+
+    def _on_save_world(self) -> None:
+        from core.world.world_model import WorldModel
+
+        try:
+            res = self.cam_ctrl.save_last_observation(WorldModel())
+            self._write_result(f"World Model update: {res}")
+        except Exception as exc:
+            self._write_result(f"World Model update failed: {exc}")
+
+    def _on_compare(self) -> None:
+        self._write_result(self.cam_ctrl.compare_last_observations())
 
     def _update_live_frame(self, png_bytes: bytes) -> None:
         if self.cam_ctrl.get_captured_png() is not None:

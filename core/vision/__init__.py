@@ -24,6 +24,14 @@ from core.vision.perception import (
     perceive_image,
     record_visual_observation,
 )
+from core.vision.world_bridge import (
+    SceneDiff,
+    StructuredSceneObservation,
+    build_shadow_world_from_observation,
+    compare_observations,
+    sync_observation_to_world_model,
+    to_structured_observation,
+)
 
 __all__ = [
     "discover_cameras",
