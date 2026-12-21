@@ -31,6 +31,7 @@ from core.vision.camera import _discover_windows_camera_names, discover_cameras
 from core.vision.grounding import enforce_visual_evidence_gate
 from core.vision.inference import run_vision_inference
 from core.vision.ocr import extract_text_from_image, is_text_or_label_question
+from core.vision.router import route_and_answer_visual_question
 from core.vision.world_bridge import (
     compare_observations,
     sync_observation_to_world_model,
@@ -346,31 +347,43 @@ class CameraSessionController:
 
             if self._inference_fn is not None:
                 res = self._inference_fn(tmp_path, question=question, model=chosen_model)
-            elif cached_ocr is not None:
-                res = run_vision_inference(
-                    tmp_path,
-                    question=question,
-                    model=chosen_model,
-                    image_source="webcam",
-                    retained=False,
-                    delete_after=True,
-                    ocr_result=cached_ocr,
-                )
-            elif self.orchestrator is not None and hasattr(self.orchestrator, "see_and_answer"):
-                res = self.orchestrator.see_and_answer(
-                    question,
-                    image_path=tmp_path,
-                    model=chosen_model,
-                )
             else:
-                res = run_vision_inference(
+                def _vision_call(p: Path, prompt: str, mdl: Optional[str]) -> Any:
+                    if self.orchestrator is not None and hasattr(self.orchestrator, "see_and_answer"):
+                        return self.orchestrator.see_and_answer(prompt, image_path=p, model=mdl)
+                    return run_vision_inference(
+                        p, question=prompt, model=mdl, image_source="webcam", retained=False, delete_after=False
+                    )
+
+                routed = route_and_answer_visual_question(
                     tmp_path,
-                    question=question,
+                    question,
+                    frame_bytes=png_bytes,
+                    frame_age_s=0.0,
+                    camera_available=True,
+                    camera_active=self.camera_running,
                     model=chosen_model,
-                    image_source="webcam",
-                    retained=False,
-                    delete_after=True,
+                    vision_fn=_vision_call,
                 )
+                self._emit_result(routed.to_ui_payload())
+                meta = enforce_visual_evidence_gate(
+                    camera_available=True,
+                    camera_active=self.camera_running,
+                    frame_bytes=png_bytes,
+                    frame_age_s=0.0,
+                    frame_passed_to_inference=True,
+                    inference_provider="ollama" if routed.vision_engine else (routed.ocr_engine or "local"),
+                    inference_model=routed.vision_engine or (f"OCR:{routed.ocr_engine}" if routed.ocr_engine else ""),
+                    inference_ran=(routed.status in ("ok", "partial", "no_text")),
+                    raw_vision_output=routed.vision_text or routed.ocr_text,
+                    final_answer=routed.combined_answer,
+                    text_only_fallback_used=False,
+                    cached_observation_used=False,
+                    inference_error=routed.vision_error or routed.ocr_error or "",
+                )
+                with self._lock:
+                    self._last_grounding_meta = meta
+                return
 
             if getattr(res, "status", None) == "ok":
                 obs = to_structured_observation(res, ocr_result=cached_ocr, source_override="webcam")
