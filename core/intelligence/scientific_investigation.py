@@ -128,6 +128,8 @@ class InvestigationResult:
     limitations: List[str] = field(default_factory=list)
     next_recommended_action: str = ""
     trace: List[Dict[str, Any]] = field(default_factory=list)
+    execution_mode: str = "deterministic_fixture"  # deterministic_fixture | live_local_model | live_tool_execution
+    model_used: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -145,6 +147,8 @@ class InvestigationResult:
             "simulated_only": self.simulated_only,
             "limitations": list(self.limitations),
             "next_recommended_action": self.next_recommended_action,
+            "execution_mode": self.execution_mode,
+            "model_used": self.model_used,
             "trace": list(self.trace),
         }
 
@@ -181,10 +185,14 @@ class ScientificInvestigationLoop:
         evidence_executor: Callable[[SafeExperimentPlan, CausalHypothesis], Dict[str, Any]],
         approved: bool = False,
         completed_candidate_ids: Optional[Set[str]] = None,
+        execution_mode: str = "deterministic_fixture",
+        model_used: Optional[str] = None,
     ) -> InvestigationResult:
         err = goal.validate()
         if err:
             raise ValueError(f"Invalid InvestigationGoal: {err}")
+        self._exec_mode = execution_mode
+        self._model_used = model_used
 
         t0 = time.monotonic()
         trace: List[Dict[str, Any]] = []
@@ -324,3 +332,21 @@ class ScientificInvestigationLoop:
             next_recommended_action=next_action,
             trace=trace,
         )
+
+
+def format_investigation_trace(result: InvestigationResult) -> str:
+    """Compact, secret-safe, human-readable trace summary of an investigation."""
+    lines = [
+        f"Investigation: {result.investigation_id} | Mode: {result.execution_mode}"
+        + (f" | Model: {result.model_used}" if result.model_used else ""),
+        f"Question: {result.question}",
+        f"Final State: {result.final_state.value} (resolved={result.resolved}, simulated_only={result.simulated_only}, confidence={result.confidence:.2f})",
+        f"Reason: {result.termination_reason}",
+        f"Steps: {len(result.steps)} | Gaps remaining: {result.gaps_count}",
+    ]
+    if result.limitations:
+        lines.append(f"Limitations: {'; '.join(result.limitations[:3])}")
+    if result.next_recommended_action:
+        lines.append(f"Next: {result.next_recommended_action}")
+    lines.append(f"Transitions: {len(result.trace)}")
+    return "\n".join(lines)
