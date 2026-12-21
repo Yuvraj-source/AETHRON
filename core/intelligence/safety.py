@@ -80,6 +80,10 @@ class SafetyPolicy:
         "battery_status",
         "wifi_status",
         "volume_query",
+        "file_search",
+        "document_read",
+        "screen_observe",
+        "browser_inspect",
     }
 
     # Actions that change state or have side effects and require confirmation.
@@ -95,6 +99,10 @@ class SafetyPolicy:
         "folder_open",
         "website_open",
         "app_open",
+        "file_organize",
+        "camera_capture",
+        "browser_action",
+        "report_save",
     }
 
     # Externally-visible communications that always require confirmation.
