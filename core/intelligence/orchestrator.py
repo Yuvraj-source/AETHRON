@@ -140,7 +140,7 @@ class AethronOrchestrator:
             )
         return self._mission_executor
 
-    def get_agent_coordinator(self):
+    def get_agent_coordinator(self, world_model=None):
         """Return a Master-supervised :class:`AgentCoordinator` sharing Core policy."""
         from core.intelligence.agents import AgentCoordinator
 
@@ -149,11 +149,12 @@ class AethronOrchestrator:
             registry=self._get_skill_registry(),
             provider=self.provider,
             research_engine=self._research_engine,
+            world_model=world_model,
         )
 
-    def coordinate_goal(self, user_goal: str, *, parallel: bool = False, skill_task=None):
+    def coordinate_goal(self, user_goal: str, *, parallel: bool = False, skill_task=None, world_model=None):
         """Delegate a complex goal through Master AETHRON's specialist coordinator."""
-        return self.get_agent_coordinator().coordinate_goal(
+        return self.get_agent_coordinator(world_model=world_model).coordinate_goal(
             user_goal, parallel=parallel, skill_task=skill_task
         )
 

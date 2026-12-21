@@ -151,6 +151,7 @@ class AgentCoordinator:
         registry: Optional[SkillRegistry] = None,
         provider: Optional[AIProvider] = None,
         research_engine: Optional[Any] = None,
+        world_model: Optional[Any] = None,
         profiles: Optional[Dict[AgentRole, AgentProfile]] = None,
         max_tasks: int = 8,
         max_workers: int = 3,
@@ -160,6 +161,7 @@ class AgentCoordinator:
         self.registry = registry
         self.provider = provider
         self.research_engine = research_engine
+        self.world_model = world_model
         self.verifier = VerificationEngine()
         self.profiles: Dict[AgentRole, AgentProfile] = dict(DEFAULT_AGENT_PROFILES)
         if profiles:
@@ -412,8 +414,11 @@ class AgentCoordinator:
                 verified=False,
             )
         avail = [s.name for s in self.registry.list_skills()] if self.registry is not None else []
-        prompt = (
-            f"Goal: {task.objective}\n"
+        world_ctx = task.metadata.get("world_context") or ""
+        prompt = f"Goal: {task.objective}\n"
+        if world_ctx:
+            prompt += f"{world_ctx}\n"
+        prompt += (
             f"Available skills: {', '.join(avail) or 'none'}\n"
             "List 2-4 concise actionable steps."
         )
@@ -442,14 +447,19 @@ class AgentCoordinator:
     def _exec_reviewer(self, task: AgentTask) -> AgentResult:
         prior = task.metadata.get("prior_results") or []
         issues = self.review_results(prior)
+        world_ctx = task.metadata.get("world_context") or ""
         if self.provider is not None and self.provider.is_available() and prior:
             digest = "\n".join(
                 f"- {r.task_id} ({r.role.value}): status={r.status}, verified={r.verified}, out={(r.output or '')[:200]}"
                 for r in prior
             )
+            review_prompt = f"Goal: {task.objective}\n"
+            if world_ctx:
+                review_prompt += f"{world_ctx}\n"
+            review_prompt += f"Results:\n{digest}\nGive a concise review."
             resp = self.provider.chat([
                 AIMessage(role="system", content=self.profiles[AgentRole.REVIEWER].system_guidance),
-                AIMessage(role="user", content=f"Goal: {task.objective}\nResults:\n{digest}\nGive a concise review."),
+                AIMessage(role="user", content=review_prompt),
             ])
             text = (resp.content or "").strip()
         else:
@@ -496,12 +506,21 @@ class AgentCoordinator:
                 trace=list(self.trace_log),
             )
 
+        world_ctx = ""
+        if self.world_model is not None:
+            try:
+                world_ctx = self.world_model.format_context_summary(goal.original_goal)
+            except Exception:
+                world_ctx = ""
+
         tasks: List[AgentTask] = []
         if goal.goal_type == "research":
-            tasks.append(AgentTask("research_1", AgentRole.RESEARCHER, goal.original_goal))
+            tasks.append(AgentTask("research_1", AgentRole.RESEARCHER, goal.original_goal, metadata={"world_context": world_ctx}))
         elif goal.goal_type == "multi_step_goal" or skill_task is not None:
-            tasks.append(AgentTask("plan_1", AgentRole.PLANNER, goal.original_goal))
+            tasks.append(AgentTask("plan_1", AgentRole.PLANNER, goal.original_goal, metadata={"world_context": world_ctx}))
             if skill_task is not None:
+                if world_ctx and "world_context" not in skill_task.metadata:
+                    skill_task.metadata["world_context"] = world_ctx
                 if "plan_1" not in skill_task.depends_on:
                     skill_task.depends_on = [*skill_task.depends_on, "plan_1"]
                 tasks.append(skill_task)
@@ -518,7 +537,7 @@ class AgentCoordinator:
             "review_final",
             AgentRole.REVIEWER,
             goal.original_goal,
-            metadata={"prior_results": list(outcome.results)},
+            metadata={"prior_results": list(outcome.results), "world_context": world_ctx},
         )
         review_res = self._run_single(review_task, self._exec_reviewer)
         all_results = [*outcome.results, review_res]
