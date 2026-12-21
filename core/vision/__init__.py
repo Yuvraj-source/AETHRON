@@ -8,6 +8,14 @@ from core.vision.inference import (
     run_vision_inference,
     validate_image_file,
 )
+from core.vision.ocr import (
+    OCRResult,
+    OCRTextRegion,
+    RECOMMENDED_OCR_ENGINES,
+    check_ocr_capabilities,
+    extract_text_from_image,
+    is_text_or_label_question,
+)
 from core.vision.perception import (
     PerceptionDomain,
     VisualObservation,

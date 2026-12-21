@@ -60,14 +60,16 @@ RECOMMENDED_VISION_MODELS: List[Dict[str, str]] = [
     },
 ]
 
-_STRUCTURED_VISION_PROMPT = """Analyze the provided image and answer the user's question honestly.
+_STRUCTURED_VISION_PROMPT = """Analyze the provided image and answer the user's actual question concisely.
+Describe ONLY visible evidence. Do NOT invent activities, emotions, intentions, brand letters, or context.
+Distinguish observation from inference. If a label, text, or object is unclear, state uncertainty explicitly.
 Do NOT identify specific people by name. Do NOT give medical diagnoses.
 Return JSON only:
 {
-  "description": "Concise grounded description of what is visible",
+  "description": "Concise grounded answer based only on visible evidence",
   "detected_objects": ["object1", "object2"],
   "attributes": {"lighting": "...", "setting": "..."},
-  "uncertainty": "Describe anything unclear or not visible"
+  "uncertainty": "Describe anything unclear, blurry, or not visible"
 }
 """
 
@@ -229,6 +231,7 @@ def run_vision_inference(
     timeout: int = 90,
     transport: Optional[Callable[[bytes, str, str, str, int], str]] = None,
     caps_probe: Optional[Callable[[], Dict[str, Any]]] = None,
+    ocr_result: Optional[Any] = None,
 ) -> VisionInferenceResult:
     """Run real multimodal inference on a validated image file."""
     path = Path(image_path)
@@ -284,8 +287,14 @@ def run_vision_inference(
 
         img_bytes = path.read_bytes()
         call_fn = transport or _default_ollama_vision_call
+        effective_prompt = question.strip()
+        ocr_ctx = ""
+        if ocr_result is not None and hasattr(ocr_result, "to_prompt_context"):
+            ocr_ctx = ocr_result.to_prompt_context()
+            if ocr_ctx:
+                effective_prompt = f"{effective_prompt}\n\n{ocr_ctx}"
         try:
-            raw_text = call_fn(img_bytes, question.strip(), chosen_model, ollama_base_url, timeout)
+            raw_text = call_fn(img_bytes, effective_prompt, chosen_model, ollama_base_url, timeout)
         except Exception as exc:
             return VisionInferenceResult(
                 status="failed",

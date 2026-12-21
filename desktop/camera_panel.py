@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, Optional
 from core.automation.vision import check_vision_capabilities
 from core.vision.camera import _discover_windows_camera_names, discover_cameras
 from core.vision.inference import run_vision_inference
+from core.vision.ocr import extract_text_from_image, is_text_or_label_question
 
 FONT_FAMILY = "Segoe UI"
 
@@ -85,6 +86,7 @@ class CameraSessionController:
         self._lock = threading.Lock()
         self._latest_png: Optional[bytes] = None
         self._captured_png: Optional[bytes] = None
+        self._cached_ocr: Any = None
         self.camera_running = False
         self.inferencing = False
         self._selected_model: Optional[str] = None
@@ -198,6 +200,58 @@ class CameraSessionController:
     def clear_captured(self) -> None:
         with self._lock:
             self._captured_png = None
+            self._cached_ocr = None
+
+    def read_text_ocr(self) -> bool:
+        """Run on-demand local OCR asynchronously on the current frame."""
+        if self.inferencing:
+            return False
+        with self._lock:
+            png_bytes = self._captured_png or self._latest_png
+        if not png_bytes:
+            self._emit_result({
+                "status": "no_image",
+                "error": "No image captured yet. Start the camera and capture a frame first.",
+                "latency_seconds": 0.0,
+            })
+            return False
+        self.inferencing = True
+        self._emit_status("thinking", "Running local OCR…")
+        threading.Thread(target=self._ocr_worker, args=(png_bytes,), daemon=True).start()
+        return True
+
+    def _ocr_worker(self, png_bytes: bytes) -> None:
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+                f.write(png_bytes)
+                tmp_path = Path(f.name)
+            ocr_res = extract_text_from_image(tmp_path, delete_after=True)
+            with self._lock:
+                self._cached_ocr = ocr_res if ocr_res.status == "ok" else None
+            self._emit_result({
+                "status": ocr_res.status,
+                "model": f"OCR:{ocr_res.engine or 'none'}",
+                "description": ocr_res.extracted_text or ("(No readable text detected.)" if ocr_res.status == "no_text" else ""),
+                "detected_objects": [],
+                "limitations": (
+                    [f"OCR confidence: {ocr_res.confidence:.2f} (unverified reading)"]
+                    if ocr_res.confidence is not None
+                    else []
+                ),
+                "error": ocr_res.error,
+                "latency_seconds": ocr_res.processing_latency,
+                "retained": False,
+                "verified": False,
+            })
+        finally:
+            if tmp_path is not None and tmp_path.is_file():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+            self.inferencing = False
+            self._emit_status("live" if self.camera_running else "idle", "Live preview active" if self.camera_running else "Camera stopped")
 
     def get_captured_png(self) -> Optional[bytes]:
         with self._lock:
@@ -253,8 +307,21 @@ class CameraSessionController:
                 f.write(png_bytes)
                 tmp_path = Path(f.name)
 
+            with self._lock:
+                cached_ocr = self._cached_ocr if is_text_or_label_question(question) else None
+
             if self._inference_fn is not None:
                 res = self._inference_fn(tmp_path, question=question, model=chosen_model)
+            elif cached_ocr is not None:
+                res = run_vision_inference(
+                    tmp_path,
+                    question=question,
+                    model=chosen_model,
+                    image_source="webcam",
+                    retained=False,
+                    delete_after=True,
+                    ocr_result=cached_ocr,
+                )
             elif self.orchestrator is not None and hasattr(self.orchestrator, "see_and_answer"):
                 res = self.orchestrator.see_and_answer(
                     question,
@@ -377,7 +444,10 @@ class CameraVisionPanel(tk.Frame):
         self.question_entry.bind("<Return>", lambda _e: self._on_ask())
 
         self.btn_ask = tk.Button(right, text="Ask AETHRON", bg=p.accent, fg=p.bg_root, bd=0, padx=14, pady=8, cursor="hand2", font=(FONT_FAMILY, 9, "bold"), command=self._on_ask)
-        self.btn_ask.pack(fill="x", padx=16, pady=(0, 10))
+        self.btn_ask.pack(fill="x", padx=16, pady=(0, 6))
+
+        self.btn_ocr = tk.Button(right, text="Read Text / OCR", bg=p.bg_elevated, fg=p.text_primary, bd=0, padx=14, pady=7, cursor="hand2", font=(FONT_FAMILY, 9), command=self._on_ocr)
+        self.btn_ocr.pack(fill="x", padx=16, pady=(0, 10))
 
         for sample in SAMPLE_QUESTIONS[:4]:
             tk.Button(
@@ -455,8 +525,15 @@ class CameraVisionPanel(tk.Frame):
     def _on_ask(self) -> None:
         q = self.question_entry.get().strip()
         self.btn_ask.configure(state="disabled", text="Analyzing…")
+        self.btn_ocr.configure(state="disabled")
         self.meta_lbl.configure(text="Status: Running vision inference…")
         self.cam_ctrl.ask_about_image(q)
+
+    def _on_ocr(self) -> None:
+        self.btn_ask.configure(state="disabled")
+        self.btn_ocr.configure(state="disabled", text="Reading text…")
+        self.meta_lbl.configure(text="Status: Running local OCR…")
+        self.cam_ctrl.read_text_ocr()
 
     def _update_live_frame(self, png_bytes: bytes) -> None:
         if self.cam_ctrl.get_captured_png() is not None:
@@ -480,6 +557,7 @@ class CameraVisionPanel(tk.Frame):
 
     def _update_result(self, payload: Dict[str, Any]) -> None:
         self.btn_ask.configure(state="normal", text="Ask AETHRON")
+        self.btn_ocr.configure(state="normal", text="Read Text / OCR")
         status = payload.get("status", "failed")
         model = payload.get("model") or "none"
         lat = payload.get("latency_seconds", 0.0)
