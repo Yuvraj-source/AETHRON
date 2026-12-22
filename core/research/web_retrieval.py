@@ -90,6 +90,25 @@ def fetch_page(
             error="Empty URL.",
         )
 
+    # Phase 10.15: Enforce hard WhatsApp exclusion on web retrieval.
+    parsed_check = urllib.parse.urlparse(url.strip())
+    host_check = (parsed_check.hostname or "").lower()
+    if (
+        host_check == "wa.me"
+        or host_check.endswith(".wa.me")
+        or "whatsapp" in host_check
+        or "whatsapp" in url.lower()
+    ):
+        return RetrievedPage(
+            url=url.strip(),
+            title="",
+            text="",
+            domain=host_check,
+            status_code=0,
+            retrieved_at=_now_iso(),
+            error="WhatsApp is strictly excluded from AETHRON web retrieval.",
+        )
+
     url = url.strip()
 
     # Validate scheme.

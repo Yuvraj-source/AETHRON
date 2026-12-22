@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import webbrowser
 from dataclasses import asdict, dataclass, field
@@ -40,7 +41,7 @@ _BLOCKED_SHELLS = frozenset({"cmd", "cmd.exe", "powershell", "powershell.exe", "
 
 # Strictly excluded applications/domains (Phase 10.13: WhatsApp hard exclusion).
 _EXCLUDED_APP_RE = re.compile(
-    r"(?:\bwhats\s*app\b|web\.whatsapp\.com|\bwa\.me\b|\bwhatsapp\.exe\b|whatsapp://)",
+    r"(?:\bwhats\s*app\b|whatsapp\.com|whatsapp\.net|\bwa\.me\b|\bwhatsapp\.exe\b|whatsapp://)",
     re.IGNORECASE,
 )
 
@@ -327,6 +328,7 @@ class AppResolution:
 
 
 _REGISTRY_CACHE_LOCK_PATH_TTL = 60.0
+_REGISTRY_CACHE_LOCK = threading.Lock()
 _REGISTRY_CACHE: Optional[Dict[str, str]] = None
 _REGISTRY_CACHE_TS: float = 0.0
 
@@ -334,8 +336,9 @@ _REGISTRY_CACHE_TS: float = 0.0
 def clear_registry_app_cache() -> None:
     """Clear the cached Windows Registry App Paths discovery map."""
     global _REGISTRY_CACHE, _REGISTRY_CACHE_TS
-    _REGISTRY_CACHE = None
-    _REGISTRY_CACHE_TS = 0.0
+    with _REGISTRY_CACHE_LOCK:
+        _REGISTRY_CACHE = None
+        _REGISTRY_CACHE_TS = 0.0
 
 
 def discover_registry_app_paths(*, use_cache: bool = True, ttl_seconds: float = _REGISTRY_CACHE_LOCK_PATH_TTL) -> Dict[str, str]:
@@ -347,8 +350,9 @@ def discover_registry_app_paths(*, use_cache: bool = True, ttl_seconds: float = 
     """
     global _REGISTRY_CACHE, _REGISTRY_CACHE_TS
     now = time.monotonic()
-    if use_cache and _REGISTRY_CACHE is not None and (now - _REGISTRY_CACHE_TS) < ttl_seconds:
-        return dict(_REGISTRY_CACHE)
+    with _REGISTRY_CACHE_LOCK:
+        if use_cache and _REGISTRY_CACHE is not None and (now - _REGISTRY_CACHE_TS) < ttl_seconds:
+            return dict(_REGISTRY_CACHE)
 
     discovered: Dict[str, str] = {}
     if os.name != "nt":
@@ -388,8 +392,9 @@ def discover_registry_app_paths(*, use_cache: bool = True, ttl_seconds: float = 
             except OSError:
                 continue
     if use_cache:
-        _REGISTRY_CACHE = dict(discovered)
-        _REGISTRY_CACHE_TS = now
+        with _REGISTRY_CACHE_LOCK:
+            _REGISTRY_CACHE = dict(discovered)
+            _REGISTRY_CACHE_TS = now
     return discovered
 
 

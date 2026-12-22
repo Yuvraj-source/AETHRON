@@ -35,7 +35,7 @@ from core.automation.windows_apps import (
 
 # Strictly excluded WhatsApp patterns (case-insensitive).
 _WHATSAPP_RE = re.compile(
-    r"(?:\bwhats\s*app\b|web\.whatsapp\.com|\bwa\.me\b|\bwhatsapp\.exe\b|whatsapp://)",
+    r"(?:\bwhats\s*app\b|whatsapp\.com|whatsapp\.net|\bwa\.me\b|\bwhatsapp\.exe\b|whatsapp://)",
     re.IGNORECASE,
 )
 

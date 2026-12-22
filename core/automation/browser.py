@@ -31,11 +31,16 @@ def validate_url(url: str) -> Optional[str]:
     """Validate and normalize ``url``; return error string or ``None`` if valid."""
     if not isinstance(url, str) or not url.strip():
         return "URL must be a non-empty string."
-    parsed = urllib.parse.urlparse(url.strip())
+    raw = url.strip()
+    parsed = urllib.parse.urlparse(raw)
     if parsed.scheme.lower() not in ("http", "https"):
         return f"Disallowed URL scheme '{parsed.scheme or '(none)'}'; only http/https are permitted."
     if not parsed.netloc:
         return "URL is missing a hostname."
+    # Phase 10.15: Enforce hard WhatsApp exclusion at the shared browser URL gate.
+    host = (parsed.hostname or "").lower()
+    if host == "wa.me" or host.endswith(".wa.me") or "whatsapp" in host or "whatsapp" in raw.lower():
+        return "WhatsApp is strictly excluded from AETHRON browser access."
     return None
 
 
