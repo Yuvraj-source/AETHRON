@@ -114,89 +114,36 @@ class AethronDesktopApp:
         return (nx * nw - left, ny * nh - top)
 
     def _draw_yuvraj_watermark(self, geom: tuple[float, float, float, float], h: int) -> None:
-        """Render vertical English 'YUVRAJ' cleanly inside the left shoji window pane."""
+        """Render vertical Japanese katakana 'ユブラジ' cleanly inside the left shoji pane."""
         self._sanctuary_canvas.delete("yuvraj_label")
         if self.palette.name != "sakura":
             return
-        font_sz = max(12, min(28, int(round(h * 0.032))))
-        letters = "YUVRAJ"
-        y_start, y_end = 0.21, 0.62
+        font_sz = max(14, min(30, int(round(h * 0.036))))
+        letters = "ユブラジ"
+        y_start, y_end = 0.25, 0.58
         step = (y_end - y_start) / max(1, len(letters) - 1)
         for idx, ch in enumerate(letters):
             lx, ly = self._norm_to_canvas(0.066, y_start + idx * step, geom)
             self._sanctuary_canvas.create_text(
                 lx + 1, ly + 2, text=ch,
-                font=("Georgia", font_sz, "bold"),
+                font=("Yu Gothic", font_sz, "bold"),
                 fill="#120E14", tags="yuvraj_label",
             )
             self._sanctuary_canvas.create_text(
                 lx, ly, text=ch,
-                font=("Georgia", font_sz, "bold"),
+                font=("Yu Gothic", font_sz, "bold"),
                 fill="#EADEC6", tags="yuvraj_label",
             )
 
-    def _draw_lantern_flame(self) -> None:
-        """Lightweight flickering flame animation inside the bottom-left stone lantern."""
-        c = self._sanctuary_canvas
-        c.delete("lantern_flame")
-        if self.palette.name != "sakura" or self._sanctuary_geom is None:
-            return
-        fx, fy = self._norm_to_canvas(0.1543, 0.8612, self._sanctuary_geom)
-        nw, nh, _, _ = self._sanctuary_geom
-        s = max(0.65, min(1.5, nh / 660.0))
-        t = self._flame_phase
-        # Irregular gentle flicker via summed harmonics (no harsh strobe).
-        flicker = 0.5 + 0.28 * math.sin(t * 2.3) + 0.14 * math.sin(t * 5.7 + 0.9) + 0.08 * math.cos(t * 9.1)
-        sway = (math.sin(t * 3.1 + 0.4) * 1.4 + math.cos(t * 6.4) * 0.6) * s
-        lift = (flicker * 3.4) * s
-
-        # Subtle outer warm amber glow
-        gr = (14.5 + flicker * 4.5) * s
-        c.create_oval(
-            fx - gr, fy - gr * 0.85, fx + gr, fy + gr * 0.85,
-            fill="#6B3410", outline="", stipple="gray25", tags="lantern_flame",
-        )
-        # Outer orange flame teardrop
-        oh = (13.0 + lift) * s
-        ow = (5.4 + flicker * 1.1) * s
-        c.create_polygon(
-            fx, fy - oh,
-            fx + ow * 0.9 + sway * 0.4, fy - oh * 0.35,
-            fx + ow, fy + 3.5 * s,
-            fx, fy + 6.5 * s,
-            fx - ow, fy + 3.5 * s,
-            fx - ow * 0.9 + sway * 0.4, fy - oh * 0.35,
-            smooth=True, fill="#E07A1F", outline="", tags="lantern_flame",
-        )
-        # Inner golden flame
-        ih = (9.0 + lift * 0.75) * s
-        iw = (3.4 + flicker * 0.7) * s
-        c.create_polygon(
-            fx + sway * 0.5, fy - ih,
-            fx + iw + sway * 0.25, fy - ih * 0.25,
-            fx + iw * 0.85, fy + 3.0 * s,
-            fx, fy + 4.8 * s,
-            fx - iw * 0.85, fy + 3.0 * s,
-            fx - iw + sway * 0.25, fy - ih * 0.25,
-            smooth=True, fill="#FBBF24", outline="", tags="lantern_flame",
-        )
-        # Brightest incandescent core
-        cr = (2.1 + flicker * 0.6) * s
-        c.create_oval(
-            fx - cr * 0.85 + sway * 0.2, fy - cr * 0.6,
-            fx + cr * 0.85 + sway * 0.2, fy + cr * 1.2,
-            fill="#FEF3C7", outline="", tags="lantern_flame",
-        )
-
     def _draw_welcome_overlay_text(self, cx: float, core_cy: float) -> None:
-        """Draw crisp seamless 'AKIRA' heading and subtitle over the sanctuary canvas."""
+        """Draw crisp seamless 'AKARI' heading and subtitle over the sanctuary canvas."""
         c = self._sanctuary_canvas
         c.delete("welcome_text")
         if self.palette.name != "sakura":
             return
         title_y = core_cy + 114
         sub_y = core_cy + 148
-        title_txt = "AKIRA"
+        title_txt = "AKARI"
         sub_txt = 'Say "Hey Akari" or type below.'
         c.create_text(
             cx + 1, title_y + 2, text=title_txt,
@@ -288,7 +235,6 @@ class AethronDesktopApp:
             c.create_image(0, 0, anchor="nw", image=self._sanctuary_photo, tags="bg_img")
             self._draw_yuvraj_watermark(self._sanctuary_geom, h)
             self._draw_welcome_overlay_text(cx, core_cy)
-            self._draw_lantern_flame()
 
             # Hide opaque boxed frame; float core + quick-action chips cleanly over the scene.
             self._welcome_inner.place_forget()
@@ -605,7 +551,6 @@ class AethronDesktopApp:
         self._sanctuary_core_photo = None
         self._sanctuary_size = (0, 0)
         self._sanctuary_geom = None
-        self._flame_phase = 0.0
         self._sanctuary_canvas = tk.Canvas(
             self.welcome_frame, bd=0, highlightthickness=0, bg=p.bg_root,
         )
@@ -621,7 +566,7 @@ class AethronDesktopApp:
         ident = self.controller.identity_summary()
         self.welcome_title = tk.Label(
             welcome_inner,
-            text="AKIRA" if p.name == "sakura" else ident["name"],
+            text="AKARI" if p.name == "sakura" else ident["name"],
             font=(FONT_FAMILY, 24, "bold"),
             fg=p.text_primary,
             bg=p.bg_root,
@@ -1299,7 +1244,7 @@ class AethronDesktopApp:
         if hasattr(self, "_welcome_chips"):
             self._welcome_chips.configure(bg=p.bg_root)
         self.welcome_title.configure(
-            text="AKIRA" if p.name == "sakura" else ident["name"],
+            text="AKARI" if p.name == "sakura" else ident["name"],
             fg=p.text_primary, bg=p.bg_root,
         )
         self.welcome_sub.configure(
@@ -1609,9 +1554,6 @@ class AethronDesktopApp:
         self.orb.tick()
         if self._active_view == "chat" and not self._has_messages:
             self.welcome_core.tick()
-            if self.palette.name == "sakura" and hasattr(self, "_sanctuary_canvas"):
-                self._flame_phase = (self._flame_phase + 0.14) % (2.0 * math.pi * 100.0)
-                self._draw_lantern_flame()
         elif self._active_view == "voice":
             self.voice_core.tick()
             self.soundwave.tick()

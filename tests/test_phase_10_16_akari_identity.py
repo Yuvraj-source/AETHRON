@@ -87,7 +87,7 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         finally:
             root.destroy()
 
-    def test_05_sakura_home_akira_yuvraj_and_lantern_flame(self) -> None:
+    def test_05_sakura_home_akari_katakana_and_no_lantern_flame(self) -> None:
         import tkinter as tk
         from types import SimpleNamespace
         from unittest.mock import MagicMock
@@ -108,44 +108,40 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         app = AethronDesktopApp(controller=ctrl, root=root)
         try:
             app._update_sanctuary_backdrop(force=True)
-            # Central heading is simply AKIRA
-            self.assertEqual(app.welcome_title.cget("text"), "AKIRA")
+            # Central heading is AKARI (never AKIRA)
+            self.assertEqual(app.welcome_title.cget("text"), "AKARI")
             text_items = [
                 app._sanctuary_canvas.itemcget(i, "text")
                 for i in app._sanctuary_canvas.find_withtag("welcome_text")
             ]
-            self.assertIn("AKIRA", text_items)
+            self.assertIn("AKARI", text_items)
+            self.assertNotIn("AKIRA", text_items)
 
-            # Vertical YUVRAJ letters (English only) appear in the left shoji strip
-            yuvraj_items = [
+            # Vertical katakana ユブラジ appears in the left shoji strip (no English letters)
+            katakana_items = [
                 app._sanctuary_canvas.itemcget(i, "text")
                 for i in app._sanctuary_canvas.find_withtag("yuvraj_label")
             ]
-            self.assertGreaterEqual(len(yuvraj_items), 6)
+            self.assertGreaterEqual(len(katakana_items), 4)
+            for ch in "ユブラジ":
+                self.assertIn(ch, katakana_items)
             for ch in "YUVRAJ":
-                self.assertIn(ch, yuvraj_items)
+                self.assertNotIn(ch, katakana_items)
 
-            # Bottom-left stone lantern flame renders and animates
-            flame_items = app._sanctuary_canvas.find_withtag("lantern_flame")
-            self.assertGreaterEqual(len(flame_items), 4)
-            coords_before = app._sanctuary_canvas.coords(flame_items[1])
-            app._flame_phase += 1.7
-            app._draw_lantern_flame()
-            flame_items_after = app._sanctuary_canvas.find_withtag("lantern_flame")
-            coords_after = app._sanctuary_canvas.coords(flame_items_after[1])
-            self.assertNotEqual(coords_before, coords_after)
+            # Custom lantern flame animation is completely removed
+            self.assertEqual(len(app._sanctuary_canvas.find_withtag("lantern_flame")), 0)
+            self.assertFalse(hasattr(app, "_draw_lantern_flame"))
 
             # Default theme clears Sakura-only overlays cleanly
             app._apply_theme("cyan")
             self.assertEqual(len(app._sanctuary_canvas.find_withtag("yuvraj_label")), 0)
-            self.assertEqual(len(app._sanctuary_canvas.find_withtag("lantern_flame")), 0)
             self.assertEqual(len(app._sanctuary_canvas.find_withtag("welcome_text")), 0)
 
-            # Switching back to Sakura restores everything
+            # Switching back to Sakura restores AKARI and ユブラジ (still no flame)
             app._apply_theme("sakura")
-            self.assertEqual(app.welcome_title.cget("text"), "AKIRA")
-            self.assertGreaterEqual(len(app._sanctuary_canvas.find_withtag("yuvraj_label")), 6)
-            self.assertGreaterEqual(len(app._sanctuary_canvas.find_withtag("lantern_flame")), 4)
+            self.assertEqual(app.welcome_title.cget("text"), "AKARI")
+            self.assertGreaterEqual(len(app._sanctuary_canvas.find_withtag("yuvraj_label")), 4)
+            self.assertEqual(len(app._sanctuary_canvas.find_withtag("lantern_flame")), 0)
         finally:
             app._destroyed = True
             root.destroy()
