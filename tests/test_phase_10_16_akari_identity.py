@@ -69,5 +69,23 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
             self.assertEqual(m2.get_due_greeting(now=morning_next), "Good morning, Master.")
 
 
+    def test_04_sakura_visual_assets_and_emblem_render(self) -> None:
+        from desktop.energy_core import _AKARI_EMBLEM_PATH, _AKARI_SANCTUARY_BG_PATH, EnergyCoreCanvas
+        import tkinter as tk
+
+        self.assertTrue(_AKARI_SANCTUARY_BG_PATH.is_file(), "Missing akari_sanctuary_bg.png")
+        self.assertTrue(_AKARI_EMBLEM_PATH.is_file(), "Missing akari_emblem.png")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            pal = get_theme("sakura")
+            core = EnergyCoreCanvas(root, pal, size=176, bg=pal.bg_root)
+            core.tick()
+            # Crest image must have been loaded and retained.
+            self.assertIsNotNone(core._emblem_photo)
+        finally:
+            root.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()

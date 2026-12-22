@@ -27,7 +27,7 @@ from desktop.controller import (
     STATE_UNAVAILABLE,
     STATE_WAITING_APPROVAL,
 )
-from desktop.energy_core import EnergyCoreCanvas, SoundwaveCanvas
+from desktop.energy_core import EnergyCoreCanvas, SoundwaveCanvas, _AKARI_SANCTUARY_BG_PATH, _PIL_AVAILABLE
 from desktop.settings import VALID_PROVIDERS, VALID_THEMES, VALID_VOICE_MODES
 from desktop.theme import ThemePalette, get_theme, state_color, state_label
 
@@ -103,6 +103,42 @@ class AethronDesktopApp:
         self._schedule_mission_poll()
 
     # -- window & styles -------------------------------------------------
+
+    def _on_welcome_resize(self, _event=None) -> None:
+        self._update_sanctuary_backdrop(force=False)
+
+    def _update_sanctuary_backdrop(self, *, force: bool = False) -> None:
+        """Render and smoothly resize the Japanese samurai sanctuary backdrop in Sakura mode."""
+        if self._destroyed or not hasattr(self, "_sanctuary_bg_label"):
+            return
+        if self.palette.name != "sakura" or not _PIL_AVAILABLE or not _AKARI_SANCTUARY_BG_PATH.is_file():
+            self._sanctuary_bg_label.configure(image="", bg=self.palette.bg_root)
+            self._sanctuary_photo = None
+            return
+        w = max(self.welcome_frame.winfo_width(), 640)
+        h = max(self.welcome_frame.winfo_height(), 400)
+        prev_w, prev_h = self._sanctuary_size
+        if not force and self._sanctuary_photo is not None and abs(w - prev_w) < 16 and abs(h - prev_h) < 16:
+            return
+        try:
+            from PIL import Image, ImageTk
+
+            if self._sanctuary_pil is None:
+                self._sanctuary_pil = Image.open(_AKARI_SANCTUARY_BG_PATH).convert("RGB")
+            # Cover-fit without distorting aspect ratio.
+            src_w, src_h = self._sanctuary_pil.size
+            scale = max(w / src_w, h / src_h)
+            nw, nh = max(1, int(src_w * scale)), max(1, int(src_h * scale))
+            resized = self._sanctuary_pil.resize((nw, nh), Image.Resampling.LANCZOS)
+            left = max(0, (nw - w) // 2)
+            top = max(0, (nh - h) // 2)
+            cropped = resized.crop((left, top, left + w, top + h))
+            self._sanctuary_photo = ImageTk.PhotoImage(cropped)
+            self._sanctuary_size = (w, h)
+            self._sanctuary_bg_label.configure(image=self._sanctuary_photo)
+            self._sanctuary_bg_label.lower()
+        except Exception:
+            self._sanctuary_bg_label.configure(image="", bg=self.palette.bg_root)
 
     def _configure_window(self) -> None:
         self.root.title(f"AETHRON · {COMPANION_NAME} — Personal AI Companion")
@@ -408,13 +444,22 @@ class AethronDesktopApp:
         welcome_inner = tk.Frame(self.welcome_frame, bg=p.bg_root)
         welcome_inner.place(relx=0.5, rely=0.46, anchor="center")
 
+        self._sanctuary_pil = None
+        self._sanctuary_photo = None
+        self._sanctuary_size = (0, 0)
+        self._sanctuary_bg_label = tk.Label(self.welcome_frame, bd=0, bg=p.bg_root)
+        self._sanctuary_bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+        self._sanctuary_bg_label.lower()
+        self.welcome_frame.bind("<Configure>", self._on_welcome_resize)
+        self._update_sanctuary_backdrop(force=True)
+
         self.welcome_core = EnergyCoreCanvas(welcome_inner, p, size=176, bg=p.bg_root)
         self.welcome_core.pack(pady=(0, 18))
 
         ident = self.controller.identity_summary()
         self.welcome_title = tk.Label(
             welcome_inner,
-            text=ident["name"],
+            text=f"{ident['name']} · {COMPANION_NAME}" if p.name == "sakura" else ident["name"],
             font=(FONT_FAMILY, 24, "bold"),
             fg=p.text_primary,
             bg=p.bg_root,
@@ -422,7 +467,7 @@ class AethronDesktopApp:
         self.welcome_title.pack()
         self.welcome_sub = tk.Label(
             welcome_inner,
-            text="Personal intelligence online. How can I help?",
+            text='Say "Hey Akari" or type below.' if p.name == "sakura" else "Personal intelligence online. How can I help?",
             font=(FONT_FAMILY, 11),
             fg=p.text_secondary,
             bg=p.bg_root,
@@ -1081,6 +1126,16 @@ class AethronDesktopApp:
         self.voice_core.set_palette(p, bg=p.bg_root)
         self.soundwave.set_palette(p, bg=p.bg_root)
         self._configure_chat_tags()
+        self._update_sanctuary_backdrop(force=True)
+        ident = self.controller.identity_summary()
+        self.welcome_title.configure(
+            text=f"{ident['name']} · {COMPANION_NAME}" if p.name == "sakura" else ident["name"],
+            fg=p.text_primary, bg=p.bg_root,
+        )
+        self.welcome_sub.configure(
+            text='Say "Hey Akari" or type below.' if p.name == "sakura" else "Personal intelligence online. How can I help?",
+            fg=p.text_secondary, bg=p.bg_root,
+        )
         self._select_view(self._active_view)
         self.composer_bar.configure(highlightbackground=p.border)
         self.input_box.configure(insertbackground=p.accent)

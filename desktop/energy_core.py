@@ -8,8 +8,21 @@ Animations reflect real runtime state only (zero fake progress or activity).
 from __future__ import annotations
 
 import math
+from pathlib import Path
 import tkinter as tk
-from typing import List, Tuple
+from typing import List, Optional, Tuple
+
+try:
+    from PIL import Image, ImageTk
+    _PIL_AVAILABLE = True
+except Exception:  # pragma: no cover - optional fallback
+    Image = None
+    ImageTk = None
+    _PIL_AVAILABLE = False
+
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_AKARI_EMBLEM_PATH = _ASSETS_DIR / "akari_emblem.png"
+_AKARI_SANCTUARY_BG_PATH = _ASSETS_DIR / "akari_sanctuary_bg.png"
 
 from desktop.controller import (
     STATE_ERROR,
@@ -49,6 +62,9 @@ class EnergyCoreCanvas(tk.Canvas):
         self._angle = 0.0
         self._state = STATE_READY
         self._color = state_color(palette, STATE_READY)
+        self._emblem_pil: Optional[object] = None
+        self._emblem_photo: Optional[object] = None
+        self._emblem_size: int = 0
         self._particles: List[Tuple[float, float, float]] = [
             # (radius_ratio, angle_offset_deg, speed_mult)
             (0.41, 15.0, 1.0),
@@ -120,6 +136,34 @@ class EnergyCoreCanvas(tk.Canvas):
                 py = drift_y
                 petal_col = "#F472B6" if idx % 2 == 0 else "#FBCFE8"
                 self.create_oval(px - 2.5, py - 1.5, px + 2.5, py + 1.5, fill=petal_col, outline="")
+
+    def _get_akari_emblem(self, px_size: int):
+        """Lazily load and resize the Akari samurai crest PNG via Pillow."""
+        if not _PIL_AVAILABLE or Image is None or ImageTk is None or not _AKARI_EMBLEM_PATH.is_file():
+            return None
+        target = max(32, int(px_size))
+        if self._emblem_photo is not None and self._emblem_size == target:
+            return self._emblem_photo
+        try:
+            if self._emblem_pil is None:
+                self._emblem_pil = Image.open(_AKARI_EMBLEM_PATH).convert("RGBA")
+            resized = self._emblem_pil.resize((target, target), Image.Resampling.LANCZOS)
+            self._emblem_photo = ImageTk.PhotoImage(resized)
+            self._emblem_size = target
+            return self._emblem_photo
+        except Exception:
+            return None
+
+    def _draw_akari_crest(self, c: float, r_max: float, pulse: float) -> bool:
+        """Render the Akari crest centerpiece inside the Sakura hero core."""
+        if self._palette.name != "sakura" or self._size < 110:
+            return False
+        em_px = int(r_max * (1.18 + pulse * 0.04))
+        photo = self._get_akari_emblem(em_px)
+        if photo is None:
+            return False
+        self.create_image(c, c, image=photo)
+        return True
 
     def _draw_particles(self, c: float, r_max: float, compact: bool, active: bool) -> None:
         if compact:
@@ -273,7 +317,7 @@ class EnergyCoreCanvas(tk.Canvas):
             self.create_line(c + xr, c - xr, c - xr, c + xr, fill=p.status_error, width=2.0, capstyle="round")
             return
 
-        # Default: READY — serene luminous cyan/violet energy core
+        # Default: READY — Akari samurai crest in Sakura mode, luminous core otherwise.
         r_outer = r_max * (0.86 + pulse * 0.025)
         r_mid = r_max * (0.64 + pulse * 0.02)
         self.create_oval(
@@ -290,11 +334,13 @@ class EnergyCoreCanvas(tk.Canvas):
             start=(self._angle + 180) % 360, extent=78, style="arc",
             outline=p.accent_secondary, width=1.2 if compact else 1.7,
         )
+        self._draw_particles(c, r_max, compact, False)
+        if self._draw_akari_crest(c, r_max, pulse):
+            return
         self.create_oval(
             c - r_mid, c - r_mid, c + r_mid, c + r_mid,
             outline=p.accent_dim, width=1.2,
         )
-        self._draw_particles(c, r_max, compact, False)
         core_r = r_max * (0.26 + pulse * 0.03)
         self.create_oval(
             c - core_r, c - core_r, c + core_r, c + core_r,
