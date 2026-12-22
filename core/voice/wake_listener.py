@@ -18,7 +18,7 @@ MODEL_PATH = BASE_DIR / "core" / "voice" / "models" / "vosk-model"
 
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 4000
-WAKE_PHRASE = "hey wake up"
+WAKE_PHRASE = "hey akari"
 MIN_CONFIDENCE = 0.65
 
 _model = None
@@ -71,7 +71,7 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False):
             except queue.Empty:
                 pass
 
-    print('\nAETHRON STANDBY | Say "Hey, wake up"')
+    print('\nAKARI STANDBY | Say "Hey Akari"')
 
     with open_input_stream(
         samplerate=SAMPLE_RATE,
@@ -104,7 +104,7 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False):
             if confidence < MIN_CONFIDENCE:
                 continue
 
-            print("\n>>> AETHRON ACTIVATED <<<")
+            print("\n>>> AKARI ACTIVATED <<<")
             if return_trailing_audio:
                 # Drain any audio buffered immediately after the wake phrase.
                 trailing = []

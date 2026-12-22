@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import simpledialog, ttk
 from typing import Any, Dict, List, Optional
 
+from desktop.akari_greetings import COMPANION_NAME, AkariGreetingManager
 from desktop.camera_panel import CameraVisionPanel
 from desktop.intelligence_panel import IntelligencePanel
 from desktop.live_testing_panel import LiveTestingPanel
@@ -71,6 +72,7 @@ class AethronDesktopApp:
         self.controller = controller or DesktopController()
         self.root = root or tk.Tk()
         self.palette: ThemePalette = get_theme(self.controller.settings.accent_theme)
+        self.greeting_manager = AkariGreetingManager()
 
         self._missions: List[Dict[str, Any]] = []
         self._selected_mission_id: Optional[str] = None
@@ -103,7 +105,7 @@ class AethronDesktopApp:
     # -- window & styles -------------------------------------------------
 
     def _configure_window(self) -> None:
-        self.root.title("AETHRON — Personal AI Companion")
+        self.root.title(f"AETHRON · {COMPANION_NAME} — Personal AI Companion")
         self.root.geometry("1240x800")
         self.root.minsize(900, 600)
         self.root.configure(bg=self.palette.bg_root)

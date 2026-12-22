@@ -1,0 +1,73 @@
+"""Phase 10.16 — Akari Voice Identity, Time-Aware Greetings & Sakura Theme Tests."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from core.voice import wake_listener
+from desktop.akari_greetings import (
+    COMPANION_NAME,
+    WAKE_ACKNOWLEDGEMENTS,
+    WAKE_PHRASE,
+    AkariGreetingManager,
+    get_time_period,
+)
+from desktop.settings import VALID_THEMES
+from desktop.theme import get_theme
+
+
+class TestPhase1016AkariIdentity(unittest.TestCase):
+    def test_01_akari_wake_phrase_and_theme_available(self) -> None:
+        self.assertEqual(COMPANION_NAME, "Akari")
+        self.assertEqual(WAKE_PHRASE, "hey akari")
+        self.assertEqual(wake_listener.WAKE_PHRASE, "hey akari")
+        self.assertIn("sakura", VALID_THEMES)
+        pal = get_theme("sakura")
+        self.assertEqual(pal.name, "sakura")
+        self.assertEqual(pal.accent, "#F472B6")
+
+    def test_02_wake_acknowledgements_vary_without_immediate_repeat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AkariGreetingManager(state_path=Path(tmp) / "g.json")
+            first = mgr.next_wake_acknowledgement()
+            second = mgr.next_wake_acknowledgement()
+            third = mgr.next_wake_acknowledgement()
+            self.assertIn(first, WAKE_ACKNOWLEDGEMENTS)
+            self.assertIn(second, WAKE_ACKNOWLEDGEMENTS)
+            self.assertNotEqual(first, second)
+            self.assertNotEqual(second, third)
+
+    def test_03_time_aware_greetings_persist_and_do_not_repeat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "greet.json"
+            afternoon = datetime(2026, 12, 22, 14, 30)
+            evening = datetime(2026, 12, 22, 18, 30)
+            night = datetime(2026, 12, 22, 22, 15)
+            morning_next = datetime(2026, 12, 23, 8, 0)
+
+            self.assertEqual(get_time_period(afternoon), "afternoon")
+            self.assertEqual(get_time_period(evening), "evening")
+            self.assertEqual(get_time_period(night), "night")
+            self.assertEqual(get_time_period(morning_next), "morning")
+
+            m1 = AkariGreetingManager(state_path=sp)
+            # First launch in afternoon -> afternoon greeting (NOT morning!).
+            self.assertEqual(m1.get_due_greeting(now=afternoon), "Good afternoon, Master.")
+            # Same period across restart -> None (no duplicate greeting!).
+            m2 = AkariGreetingManager(state_path=sp)
+            self.assertIsNone(m2.get_due_greeting(now=afternoon))
+            # Suppressed when busy.
+            self.assertIsNone(m2.get_due_greeting(now=evening, is_busy=True))
+            # Delivered once idle in evening.
+            self.assertEqual(m2.get_due_greeting(now=evening, is_busy=False), "Good evening, Master.")
+            # Night transition.
+            self.assertEqual(m2.get_due_greeting(now=night), "Good night, Master.")
+            # Next morning transition.
+            self.assertEqual(m2.get_due_greeting(now=morning_next), "Good morning, Master.")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -15,7 +15,7 @@ DEFAULT_SETTINGS_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "desktop_settings.json"
 )
 
-VALID_THEMES = ("cyan", "violet", "emerald")
+VALID_THEMES = ("sakura", "cyan", "violet", "emerald")
 VALID_VOICE_MODES = ("standard", "command")
 VALID_PROVIDERS = ("ollama", "openai")
 

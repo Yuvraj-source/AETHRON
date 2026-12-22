@@ -104,6 +104,22 @@ class EnergyCoreCanvas(tk.Canvas):
         self.create_oval(c - g1, c - g1, c + g1, c + g1, fill=p.glow_outer, outline="")
         self.create_oval(c - g2, c - g2, c + g2, c + g2, fill=p.glow_mid, outline="")
         self.create_oval(c - g3, c - g3, c + g3, c + g3, fill=p.accent_glow, outline="")
+        # Subtle Japanese samurai/sakura atmospheric accents (non-compact hero core only).
+        if p.name == "sakura" and self._size >= 110:
+            # Distant warm lantern glows flanking the core
+            lx_off = r_max * 0.86
+            ly = c + r_max * 0.14
+            for lx in (c - lx_off, c + lx_off):
+                self.create_oval(lx - 8, ly - 8, lx + 8, ly + 8, fill="#3D2618", outline="")
+                self.create_oval(lx - 4, ly - 4, lx + 4, ly + 4, fill="#F5B041", outline="")
+            # Gentle drifting sakura blossom petals
+            for idx in range(6):
+                drift_x = (self._angle * (0.35 + idx * 0.05) + idx * 31) % self._size
+                drift_y = (self._angle * (0.28 + idx * 0.04) + idx * 27) % self._size
+                px = drift_x
+                py = drift_y
+                petal_col = "#F472B6" if idx % 2 == 0 else "#FBCFE8"
+                self.create_oval(px - 2.5, py - 1.5, px + 2.5, py + 1.5, fill=petal_col, outline="")
 
     def _draw_particles(self, c: float, r_max: float, compact: bool, active: bool) -> None:
         if compact:
