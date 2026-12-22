@@ -441,8 +441,14 @@ class AethronDesktopApp:
         self.welcome_frame = tk.Frame(view, bg=p.bg_root)
         self.welcome_frame.pack(fill="both", expand=True)
 
-        welcome_inner = tk.Frame(self.welcome_frame, bg=p.bg_root)
-        welcome_inner.place(relx=0.5, rely=0.46, anchor="center")
+        # Subtle dark framing around centered Home stack so controls stay readable over sanctuary art.
+        welcome_inner = tk.Frame(
+            self.welcome_frame, bg=p.bg_root, padx=22, pady=18,
+            highlightbackground=p.border if p.name == "sakura" else p.bg_root,
+            highlightthickness=1 if p.name == "sakura" else 0,
+        )
+        self._welcome_inner = welcome_inner
+        welcome_inner.place(relx=0.5, rely=0.47, anchor="center")
 
         self._sanctuary_pil = None
         self._sanctuary_photo = None
@@ -944,10 +950,11 @@ class AethronDesktopApp:
         self.theme_var = tk.StringVar(value=self.controller.settings.accent_theme)
         tr = tk.Frame(ac, bg=p.bg_card)
         tr.pack(fill="x")
-        for tname in VALID_THEMES:
+        # User-facing appearance selector: ONLY Sakura and Default.
+        for tvalue, tlabel in (("sakura", "Sakura"), ("cyan", "Default")):
             tk.Radiobutton(
-                tr, text=tname.title(), variable=self.theme_var, value=tname,
-                command=lambda t=tname: self._apply_theme(t),
+                tr, text=tlabel, variable=self.theme_var, value=tvalue,
+                command=lambda t=tvalue: self._apply_theme(t),
                 bg=p.bg_card, fg=p.silver, selectcolor=p.bg_elevated,
                 activebackground=p.bg_card, activeforeground=p.text_primary,
                 font=(FONT_FAMILY, 9),
@@ -1128,6 +1135,13 @@ class AethronDesktopApp:
         self._configure_chat_tags()
         self._update_sanctuary_backdrop(force=True)
         ident = self.controller.identity_summary()
+        self.welcome_core.configure(bg=p.bg_root)
+        if hasattr(self, "_welcome_inner"):
+            self._welcome_inner.configure(
+                bg=p.bg_root,
+                highlightbackground=p.border if p.name == "sakura" else p.bg_root,
+                highlightthickness=1 if p.name == "sakura" else 0,
+            )
         self.welcome_title.configure(
             text=f"{ident['name']} · {COMPANION_NAME}" if p.name == "sakura" else ident["name"],
             fg=p.text_primary, bg=p.bg_root,

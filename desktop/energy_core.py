@@ -335,8 +335,7 @@ class EnergyCoreCanvas(tk.Canvas):
             outline=p.accent_secondary, width=1.2 if compact else 1.7,
         )
         self._draw_particles(c, r_max, compact, False)
-        if self._draw_akari_crest(c, r_max, pulse):
-            return
+        # Keep the rotating luminous energy core ball visible and functional in all themes.
         self.create_oval(
             c - r_mid, c - r_mid, c + r_mid, c + r_mid,
             outline=p.accent_dim, width=1.2,

@@ -69,7 +69,7 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
             self.assertEqual(m2.get_due_greeting(now=morning_next), "Good morning, Master.")
 
 
-    def test_04_sakura_visual_assets_and_emblem_render(self) -> None:
+    def test_04_sakura_visual_assets_and_rotating_core(self) -> None:
         from desktop.energy_core import _AKARI_EMBLEM_PATH, _AKARI_SANCTUARY_BG_PATH, EnergyCoreCanvas
         import tkinter as tk
 
@@ -80,9 +80,10 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         try:
             pal = get_theme("sakura")
             core = EnergyCoreCanvas(root, pal, size=176, bg=pal.bg_root)
+            start_angle = core._angle
             core.tick()
-            # Crest image must have been loaded and retained.
-            self.assertIsNotNone(core._emblem_photo)
+            self.assertNotEqual(core._angle, start_angle)
+            self.assertGreater(len(core.find_all()), 0)
         finally:
             root.destroy()
 
