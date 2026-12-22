@@ -28,16 +28,16 @@ DEFAULT_GREETING_STATE_PATH = (
 )
 
 WAKE_ACKNOWLEDGEMENTS: Tuple[str, ...] = (
-    "I'm here, Master. How can I help you?",
-    "Hello, Master. How can I help you?",
+    "I'm here, Master Yuvi. How can I help?",
     "I'm listening, Master.",
+    "Yes, Master Yuvi — ready when you are.",
 )
 
 TIME_GREETINGS: Dict[str, str] = {
-    "morning": "Good morning, Master.",
-    "afternoon": "Good afternoon, Master.",
-    "evening": "Good evening, Master.",
-    "night": "Good night, Master.",
+    "morning": "Good morning, Master Yuvi. I'm here and ready.",
+    "afternoon": "Good afternoon, Master Yuvi. I'm here and ready.",
+    "evening": "Good evening, Master Yuvi. I'm here and ready.",
+    "night": "Good evening, Master Yuvi. Ready whenever you need me.",
 }
 
 
@@ -102,7 +102,7 @@ class AkariGreetingManager:
         """Return a natural wake acknowledgement without repeating the previous one."""
         with self._lock:
             if not self._acks:
-                return "I'm listening, Master."
+                return "I'm listening, Master Yuvi."
             self._last_ack_index = (self._last_ack_index + 1) % len(self._acks)
             return self._acks[self._last_ack_index]
 

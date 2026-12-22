@@ -640,7 +640,7 @@ class DesktopController:
                 # Wake phrase detected -> acknowledge and hand off cleanly to STT!
                 self._emit_voice_state("activated", 'Wake phrase detected — listening…')
                 if self.settings.voice_output_enabled and self._tts_available:
-                    t_ack = self.speak_text("Yes, Master.")
+                    t_ack = self.speak_text("Yes, Master Yuvi.")
                     if t_ack is not None:
                         t_ack.join(timeout=2.5)
                 t_cmd = self.start_listening(initial_audio=trailing)

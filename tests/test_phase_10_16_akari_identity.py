@@ -62,18 +62,30 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
 
             m1 = AkariGreetingManager(state_path=sp)
             # First launch in afternoon -> afternoon greeting (NOT morning!).
-            self.assertEqual(m1.get_due_greeting(now=afternoon), "Good afternoon, Master.")
+            self.assertEqual(
+                m1.get_due_greeting(now=afternoon),
+                "Good afternoon, Master Yuvi. I'm here and ready.",
+            )
             # Same period across restart -> None (no duplicate greeting!).
             m2 = AkariGreetingManager(state_path=sp)
             self.assertIsNone(m2.get_due_greeting(now=afternoon))
             # Suppressed when busy.
             self.assertIsNone(m2.get_due_greeting(now=evening, is_busy=True))
             # Delivered once idle in evening.
-            self.assertEqual(m2.get_due_greeting(now=evening, is_busy=False), "Good evening, Master.")
+            self.assertEqual(
+                m2.get_due_greeting(now=evening, is_busy=False),
+                "Good evening, Master Yuvi. I'm here and ready.",
+            )
             # Night transition.
-            self.assertEqual(m2.get_due_greeting(now=night), "Good night, Master.")
+            self.assertEqual(
+                m2.get_due_greeting(now=night),
+                "Good evening, Master Yuvi. Ready whenever you need me.",
+            )
             # Next morning transition.
-            self.assertEqual(m2.get_due_greeting(now=morning_next), "Good morning, Master.")
+            self.assertEqual(
+                m2.get_due_greeting(now=morning_next),
+                "Good morning, Master Yuvi. I'm here and ready.",
+            )
 
 
     def test_04_sakura_visual_assets_and_rotating_core(self) -> None:
@@ -284,6 +296,20 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         assets = Path(__file__).resolve().parents[1] / "desktop" / "assets"
         self.assertTrue((assets / "shoji_banner_light.png").is_file())
         self.assertTrue((assets / "shoji_banner_dark.png").is_file())
+
+    def test_10_akari_identity_master_yuvi_and_honest_memory_guidance(self) -> None:
+        from core.intelligence.identity import DEFAULT_IDENTITY, build_system_prompt
+
+        prompt = build_system_prompt(DEFAULT_IDENTITY)
+        self.assertEqual(DEFAULT_IDENTITY.name, "AETHRON")
+        self.assertEqual(DEFAULT_IDENTITY.companion_name, "Akari")
+        self.assertEqual(DEFAULT_IDENTITY.preferred_address, "Master Yuvi")
+        self.assertIn("Akari", prompt)
+        self.assertIn("AETHRON", prompt)
+        self.assertIn("Master Yuvi", prompt)
+        self.assertIn("Sensei Yuvi", prompt)
+        self.assertIn("Never claim to be learning autonomously while idle", prompt)
+        self.assertIn("when memory is enabled", prompt)
 
 
 if __name__ == "__main__":
