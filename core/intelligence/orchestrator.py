@@ -12,8 +12,12 @@ state, or capabilities because those live here, not in the provider.
 from __future__ import annotations
 
 from collections import deque
+import logging
+from pathlib import Path
 import re
 from typing import Deque, List, Optional
+
+_logger = logging.getLogger(__name__)
 
 from core.intelligence.clarification import ClarificationHandler
 from core.intelligence.cognitive import (
@@ -84,6 +88,12 @@ class AethronOrchestrator:
         mission_executor: Optional[MissionExecutor] = None,
         provider_router: Optional[ProviderRouter] = None,
         evaluator: Optional[ResultEvaluator] = None,
+        runtime_db_dir: Optional[str | Path] = None,
+        world_model=None,
+        experience_store=None,
+        prediction_error_store=None,
+        strategy_selector=None,
+        self_evaluation_cycle=None,
     ) -> None:
         self.provider = provider
         self.identity = identity or DEFAULT_IDENTITY
@@ -113,6 +123,93 @@ class AethronOrchestrator:
         self._skill_registry = skill_registry
         self._mission_executor = mission_executor
         self._pending_goal_mission_id: Optional[str] = None
+        # Phase 10.6: shared, lazily initialized cognitive runtime stores.
+        self._runtime_db_dir: Optional[Path] = Path(runtime_db_dir) if runtime_db_dir is not None else None
+        self._world_model = world_model
+        self._experience_store = experience_store
+        self._prediction_error_store = prediction_error_store
+        self._strategy_selector = strategy_selector
+        self._self_evaluation_cycle = self_evaluation_cycle
+
+    def _runtime_path(self, filename: str) -> Path:
+        base = self._runtime_db_dir if self._runtime_db_dir is not None else Path("data")
+        base.mkdir(parents=True, exist_ok=True)
+        return base / filename
+
+    def get_world_model(self):
+        """Return shared persistent :class:`WorldModel` (lazy, graceful fallback)."""
+        if self._world_model is None:
+            try:
+                from core.world.world_model import WorldModel
+
+                db_path = self._runtime_path("world_model.db") if self._runtime_db_dir is not None else None
+                self._world_model = WorldModel(db_path=db_path)
+            except Exception as exc:
+                _logger.warning("WorldModel initialization failed: %s", exc)
+                return None
+        return self._world_model
+
+    def get_experience_store(self):
+        """Return shared persistent :class:`ExperienceStore` (lazy, graceful fallback)."""
+        if self._experience_store is None:
+            try:
+                from core.intelligence.experience import ExperienceStore
+
+                self._experience_store = ExperienceStore(
+                    db_path=self._runtime_path("experience.db"),
+                    outcome_learner=self.outcome_learner,
+                )
+            except Exception as exc:
+                _logger.warning("ExperienceStore initialization failed: %s", exc)
+                return None
+        return self._experience_store
+
+    def get_prediction_error_store(self):
+        """Return shared persistent :class:`PredictionErrorStore` (lazy, graceful fallback)."""
+        if self._prediction_error_store is None:
+            try:
+                from core.intelligence.prediction_error_learning import PredictionErrorStore
+
+                self._prediction_error_store = PredictionErrorStore(
+                    db_path=self._runtime_path("prediction_errors.db"),
+                )
+            except Exception as exc:
+                _logger.warning("PredictionErrorStore initialization failed: %s", exc)
+                return None
+        return self._prediction_error_store
+
+    def get_strategy_selector(self):
+        """Return shared :class:`CognitiveStrategySelector` (lazy)."""
+        if self._strategy_selector is None:
+            from core.intelligence.strategies import (
+                CognitiveStrategySelector,
+                StrategyPerformanceTracker,
+                StrategyRegistry,
+            )
+
+            self._strategy_selector = CognitiveStrategySelector(
+                registry=StrategyRegistry(),
+                performance_tracker=StrategyPerformanceTracker(),
+            )
+        return self._strategy_selector
+
+    def get_self_evaluation_cycle(self):
+        """Return shared human-gated :class:`SelfEvaluationCycle` (lazy)."""
+        if self._self_evaluation_cycle is None:
+            from core.intelligence.self_evaluation_cycle import SelfEvaluationCycle
+
+            self._self_evaluation_cycle = SelfEvaluationCycle()
+        return self._self_evaluation_cycle
+
+    def get_cognitive_runtime(self) -> dict:
+        """Return shared core cognitive runtime components (Phase 10.6)."""
+        return {
+            "world_model": self.get_world_model(),
+            "experience_store": self.get_experience_store(),
+            "prediction_error_store": self.get_prediction_error_store(),
+            "strategy_selector": self.get_strategy_selector(),
+            "self_evaluation_cycle": self.get_self_evaluation_cycle(),
+        }
 
     def _get_skill_registry(self) -> SkillRegistry:
         if self._skill_registry is None:
@@ -170,10 +267,21 @@ class AethronOrchestrator:
         use_shadow_world: bool = False,
         use_agent_coordinator: bool = False,
         permission_granted: bool = False,
+        use_runtime_stores: bool = True,
         **kwargs,
     ):
-        """Execute a bounded, inspectable integrated cognitive cycle (Phase 5.5–7.2)."""
+        """Execute a bounded, inspectable integrated cognitive cycle (Phase 5.5–10.6)."""
         from core.intelligence.cognitive_loop import IntegratedCognitiveLoop
+
+        if use_runtime_stores:
+            world_model = world_model if world_model is not None else self.get_world_model()
+            experience_store = experience_store if experience_store is not None else self.get_experience_store()
+            prediction_error_store = (
+                prediction_error_store if prediction_error_store is not None else self.get_prediction_error_store()
+            )
+            strategy_selector_engine = (
+                strategy_selector_engine if strategy_selector_engine is not None else self.get_strategy_selector()
+            )
 
         coordinator = self.get_agent_coordinator(world_model=world_model) if use_agent_coordinator else None
         loop = IntegratedCognitiveLoop(
@@ -394,8 +502,8 @@ class AethronOrchestrator:
             if lower_msg in {"cancel", "never mind", "nevermind", "forget it", "stop"}:
                 try:
                     self._get_mission_engine().cancel(self._pending_goal_mission_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _logger.debug("Failed to cancel pending mission draft %s: %s", self._pending_goal_mission_id, exc)
                 self._pending_goal_mission_id = None
                 response = "Okay, I cancelled that pending mission draft."
                 self._record_interaction(user_message, response)
@@ -1040,8 +1148,8 @@ class AethronOrchestrator:
             memory_store.save_message(
                 "assistant", result.summary[:2000]
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.debug("Failed to persist research summary message: %s", exc)
 
         # Update conversation state.
         self.conversation.record_user(user_message)

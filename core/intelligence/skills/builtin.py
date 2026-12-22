@@ -35,6 +35,12 @@ from core.memory.memory_store import (
     get_relevant_memories as _mem_get_relevant,
 )
 from core.automation.skills import AUTOMATION_SKILLS
+from core.automation.windows_apps import (
+    launch_windows_app,
+    open_url_in_default_browser,
+    resolve_website_alias,
+    resolve_windows_application,
+)
 from core.research.skill import WebResearchSkill
 
 
@@ -280,13 +286,14 @@ class WifiStatusSkill(Skill):
 
 class AppOpenSkill(Skill):
     name = "app_open"
-    description = "Open an approved application or website."
+    description = "Open an approved application or website via unified Windows resolver."
     permission_category = "destructive"
 
     input_schema = {
         "type": "object",
         "properties": {
             "target": {"type": "string"},
+            "browser": {"type": "string"},
         },
         "required": ["target"],
         "additionalProperties": False,
@@ -298,34 +305,65 @@ class AppOpenSkill(Skill):
         target = params.get("target")
         if not isinstance(target, str) or not target.strip():
             return False
-        return target.strip().lower() in APPS or target.strip().lower() in WEBSITES
+        low = target.strip().lower()
+        if low in APPS or low in WEBSITES:
+            return True
+        if resolve_website_alias(target) is not None:
+            return True
+        res = resolve_windows_application(target)
+        return res.found and res.kind != "blocked"
 
     def execute(self, params: Dict[str, Any]) -> SkillResult:
-        target = params["target"].strip().lower()
-        command = f"open {target}"
-        try:
-            response = _sys_handle(command)
-        except Exception as error:  # pragma: no cover - defensive
-            return SkillResult(success=False, output="", error=str(error))
+        raw_target = params["target"].strip()
+        target = raw_target.lower()
+        browser = params.get("browser")
 
-        if response is None:
+        # Legacy APPS targets preserve existing handler compatibility.
+        if target in APPS:
+            command = f"open {target}"
+            try:
+                response = _sys_handle(command)
+            except Exception as error:  # pragma: no cover - defensive
+                return SkillResult(success=False, output="", error=str(error))
+            if response is None:
+                return SkillResult(success=False, output="", error=f"Could not open {target}.")
+            verified = response.lower().startswith(f"opening {target}.")
             return SkillResult(
-                success=False,
-                output="",
-                error=f"Could not open {target}.",
+                success=True,
+                output=response,
+                verified=verified,
+                verification_details=(
+                    f"Handler confirmed opening {target}."
+                    if verified
+                    else f"Handler did not confirm opening {target}: {response}"
+                ),
+                metadata={"target": target},
             )
 
-        verified = response.lower().startswith(f"opening {target}.")
+        # Websites / URLs route through unified browser adapter (honest launched_unverified).
+        url = WEBSITES.get(target) or resolve_website_alias(raw_target)
+        if url:
+            wres = open_url_in_default_browser(url, approved=True, browser=browser)
+            ok = wres.status in ("launched_unverified", "process_started")
+            return SkillResult(
+                success=ok,
+                output=wres.output,
+                error=wres.error or None,
+                verified=wres.verified,
+                verification_details=wres.output or wres.error,
+                metadata={"target": url, "browser": browser or "", "status": wres.status},
+            )
+
+        # Dynamic Registry / PATH Windows applications (Firefox, PowerPoint, Brave, Excel, etc.).
+        wres = launch_windows_app(raw_target, approved=True)
+        ok = wres.status in ("process_started", "launched_unverified")
         return SkillResult(
-            success=True,
-            output=response,
-            verified=verified,
-            verification_details=(
-                f"Handler confirmed opening {target}."
-                if verified
-                else f"Handler did not confirm opening {target}: {response}"
-            ),
-            metadata={"target": target},
+            success=ok,
+            output=wres.output,
+            error=wres.error or None,
+            verified=wres.verified,
+            verification_details=wres.output or wres.error,
+            metadata={"target": raw_target, "executable": wres.executable, "status": wres.status},
         )
 
 
@@ -459,13 +497,14 @@ class FolderOpenSkill(Skill):
 
 class WebsiteOpenSkill(Skill):
     name = "website_open"
-    description = "Open an approved website in the default browser."
+    description = "Open an approved website in an explicit or default browser."
     permission_category = "destructive"
 
     input_schema = {
         "type": "object",
         "properties": {
             "target": {"type": "string"},
+            "browser": {"type": "string"},
         },
         "required": ["target"],
         "additionalProperties": False,
@@ -477,34 +516,46 @@ class WebsiteOpenSkill(Skill):
         target = params.get("target")
         if not isinstance(target, str) or not target.strip():
             return False
-        return target.strip().lower() in WEBSITES
+        return target.strip().lower() in WEBSITES or resolve_website_alias(target) is not None
 
     def execute(self, params: Dict[str, Any]) -> SkillResult:
-        target = params["target"].strip().lower()
-        command = f"open {target}"
-        try:
-            response = _sys_handle(command)
-        except Exception as error:  # pragma: no cover - defensive
-            return SkillResult(success=False, output="", error=str(error))
+        raw_target = params["target"].strip()
+        target = raw_target.lower()
+        browser = params.get("browser")
 
-        if response is None:
+        if target in WEBSITES and not browser:
+            command = f"open {target}"
+            try:
+                response = _sys_handle(command)
+            except Exception as error:  # pragma: no cover - defensive
+                return SkillResult(success=False, output="", error=str(error))
+            if response is None:
+                return SkillResult(success=False, output="", error=f"Could not open {target}.")
+            verified = "browser" in response.lower()
             return SkillResult(
-                success=False,
-                output="",
-                error=f"Could not open {target}.",
+                success=verified,
+                output=response,
+                verified=verified,
+                verification_details=(
+                    f"Handler confirmed opening {target} in browser."
+                    if verified
+                    else f"Handler did not confirm browser open: {response}"
+                ),
+                metadata={"target": target},
             )
 
-        verified = "browser" in response.lower()
+        url = WEBSITES.get(target) or resolve_website_alias(raw_target)
+        if not url:
+            return SkillResult(success=False, output="", error=f"Could not resolve website '{raw_target}'.")
+        wres = open_url_in_default_browser(url, approved=True, browser=browser)
+        ok = wres.status in ("launched_unverified", "process_started")
         return SkillResult(
-            success=verified,
-            output=response,
-            verified=verified,
-            verification_details=(
-                f"Handler confirmed opening {target} in browser."
-                if verified
-                else f"Handler did not confirm browser open: {response}"
-            ),
-            metadata={"target": target},
+            success=ok,
+            output=wres.output,
+            error=wres.error or None,
+            verified=wres.verified,
+            verification_details=wres.output or wres.error,
+            metadata={"target": url, "browser": browser or "", "status": wres.status},
         )
 
 

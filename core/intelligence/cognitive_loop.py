@@ -23,9 +23,12 @@ Design invariants:
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
+
+_logger = logging.getLogger(__name__)
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -214,16 +217,16 @@ class IntegratedCognitiveLoop:
         if self.agent_coordinator is not None and hasattr(self.agent_coordinator, "cancel"):
             try:
                 self.agent_coordinator.cancel()
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("agent_coordinator.cancel() failed: %s", exc)
 
     def reset_cancellation(self) -> None:
         self._cancel_event.clear()
         if self.agent_coordinator is not None and hasattr(self.agent_coordinator, "reset_cancellation"):
             try:
                 self.agent_coordinator.reset_cancellation()
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("agent_coordinator.reset_cancellation() failed: %s", exc)
 
     def get_history(self, limit: int = 10) -> List[Dict[str, Any]]:
         limit = max(1, min(int(limit), 50))
@@ -256,8 +259,8 @@ class IntegratedCognitiveLoop:
                     note=note,
                 )
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.debug("OutcomeLearner.record() failed for strategy=%s: %s", strategy, exc)
 
     def _default_strategy(
         self,
@@ -653,8 +656,8 @@ class IntegratedCognitiveLoop:
                     )
                     chosen = sel.selected_strategy.strategy_id
                     rec.strategy_selection_detail = sel.to_dict()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _logger.debug("Strategy selector failed; falling back to default strategy: %s", exc)
             elif strategy_selector is None and advice_obj is not None:
                 if (
                     advice_obj.recommended_strategy
@@ -904,8 +907,8 @@ class IntegratedCognitiveLoop:
         if self.experience_store is not None and getattr(self.experience_store, "enabled", False):
             try:
                 self.experience_store.record_from_cycle(rec, goal_type=self._last_goal_type)
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.warning("ExperienceStore.record_from_cycle() failed: %s", exc)
         if (
             self._active_prediction is not None
             and self.prediction_error_store is not None

@@ -126,8 +126,25 @@ def classify_error(
             source_status=st,
         )
 
+    if st in ("provider_unavailable",) or (
+        "ollama" in low and ("unreachable" in low or "connection refused" in low)
+    ) or "insufficient quota" in low:
+        return ErrorDiagnosis(
+            category=ERR_PROVIDER_UNAVAILABLE,
+            message=msg or "AI model provider is unavailable.",
+            retry_safe=True,
+            user_action_needed=True,
+            suggested_action="Check provider service status or switch to another configured provider.",
+            source_status=st,
+        )
+
     if st in ("tool_unavailable", "execution_unavailable", "blocked_capability", "unavailable") or (
-        "no matching safe local tool" in low or "no executor attached" in low or "playwright is not installed" in low
+        "no matching safe local tool" in low
+        or "no executor attached" in low
+        or "playwright is not installed" in low
+        or "not installed" in low
+        or "tool unavailable" in low
+        or "unavailable" in low
     ):
         return ErrorDiagnosis(
             category=ERR_CAPABILITY_UNAVAILABLE,

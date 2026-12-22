@@ -367,22 +367,48 @@ def classify_autonomy(
 # ---------------------------------------------------------------------------
 
 def diagnose_failure(error_text: str, status_code: Optional[str] = None) -> str:
-    """Classify an execution failure into a canonical diagnosis category."""
-    low = f"{status_code or ''} {error_text or ''}".lower()
-    if not low.strip():
+    """Classify an execution failure into a canonical diagnosis category.
+
+    Delegates through :func:`core.intelligence.error_handling.classify_error`
+    while preserving legacy ``FAIL_*`` return constants.
+    """
+    from core.intelligence.error_handling import (
+        ERR_APP_NOT_INSTALLED,
+        ERR_APPROVAL_REQUIRED,
+        ERR_CAPABILITY_UNAVAILABLE,
+        ERR_INVALID_ARGS,
+        ERR_NETWORK_FAILURE,
+        ERR_PARTIAL_COMPLETION,
+        ERR_PERMISSION_DENIED,
+        ERR_TIMEOUT,
+        ERR_TOOL_RESOLUTION,
+        classify_error,
+    )
+
+    raw = f"{status_code or ''} {error_text or ''}".strip()
+    if not raw:
         return FAIL_NONE
+    low = raw.lower()
+    if "no usable sources" in low or "404" in low:
+        return FAIL_UNAVAILABLE_INFO
+    if "not a vision-capable" in low:
+        return FAIL_MISSING_DEPENDENCY
     if "permission" in low or "safety denied" in low or "approval" in low:
         return FAIL_PERMISSION_DENIED
-    if "not installed" in low or "unavailable" in low or "not a vision-capable" in low:
+
+    canon = classify_error(status=status_code or "", error_text=error_text or "")
+    if canon.category in (ERR_PERMISSION_DENIED, ERR_APPROVAL_REQUIRED):
+        return FAIL_PERMISSION_DENIED
+    if canon.category in (ERR_APP_NOT_INSTALLED, ERR_CAPABILITY_UNAVAILABLE, ERR_TOOL_RESOLUTION):
         return FAIL_MISSING_DEPENDENCY
-    if "invalid" in low or "disallowed url" in low or "missing" in low and "param" in low:
+    if canon.category == ERR_INVALID_ARGS:
         return FAIL_INVALID_INPUT
-    if "timeout" in low or "temporar" in low or "connection reset" in low or "getaddrinfo" in low:
+    if canon.category in (ERR_TIMEOUT, ERR_NETWORK_FAILURE):
         return FAIL_TRANSIENT
-    if "no usable sources" in low or "not found" in low or "404" in low:
-        return FAIL_UNAVAILABLE_INFO
-    if "partial" in low:
+    if canon.category == ERR_PARTIAL_COMPLETION:
         return FAIL_PARTIAL_SUCCESS
+    if "not found" in low:
+        return FAIL_UNAVAILABLE_INFO
     return FAIL_PERMANENT
 
 

@@ -40,7 +40,7 @@ from core.intelligence.cognitive_loop import (
     OUTCOME_FAILED,
     OUTCOME_PARTIALLY_COMPLETED,
 )
-from core.intelligence.evidence_investigation import ManagedHypothesis
+from core.intelligence.evidence_investigation import EvidenceItem, EvidenceType, ManagedHypothesis
 from core.testing.safe_task_tools import (
     ParsedLocalAction,
     execute_parsed_local_action,
@@ -273,7 +273,25 @@ class LiveTestingSessionManager:
                 )
 
             if mode == MODE_COGNITIVE_LOOP:
-                loop = IntegratedCognitiveLoop()
+                # Phase 10.6: reuse orchestrator's shared runtime stores when available.
+                wm = self.orchestrator.get_world_model() if hasattr(self.orchestrator, "get_world_model") else None
+                exp = self.orchestrator.get_experience_store() if hasattr(self.orchestrator, "get_experience_store") else None
+                pel = (
+                    self.orchestrator.get_prediction_error_store()
+                    if hasattr(self.orchestrator, "get_prediction_error_store")
+                    else None
+                )
+                sel = (
+                    self.orchestrator.get_strategy_selector()
+                    if hasattr(self.orchestrator, "get_strategy_selector")
+                    else None
+                )
+                loop = IntegratedCognitiveLoop(
+                    world_model=wm,
+                    experience_store=exp,
+                    prediction_error_store=pel,
+                    strategy_selector_engine=sel,
+                )
                 if cancel_event and cancel_event.is_set():
                     loop.cancel()
                 rec = loop.run(task)
@@ -313,18 +331,42 @@ class LiveTestingSessionManager:
                 )
 
             if mode == MODE_ADAPTIVE_INVESTIGATION:
+                research_engine = getattr(self.orchestrator, "_research_engine", None)
+                avail_tools = {"web_research"} if research_engine is not None else set()
                 h1 = ManagedHypothesis("h1", f"Supported: {task[:60]}", "user_test")
                 h2 = ManagedHypothesis("h2", f"Alternative: {task[:60]}", "user_test")
                 req = AdaptiveInvestigationRequest(
-                    rid, task, [h1, h2], available_tools=set(), max_steps=2, max_switches=1
+                    rid, task, [h1, h2], available_tools=avail_tools, max_steps=2, max_switches=1
                 )
                 runner = AdaptiveInvestigationRunner()
                 if cancel_event and cancel_event.is_set():
                     runner.cancel()
-                res = runner.run(
-                    req,
-                    lambda st, hyps, ctx: [],
-                )
+
+                def _adaptive_exec(strategy, hyps, ctx):
+                    if research_engine is None:
+                        return []
+                    try:
+                        r_res = research_engine.research(task)
+                        sources = list(getattr(r_res, "sources", None) or [])
+                        if not sources:
+                            return []
+                        return [
+                            EvidenceItem(
+                                evidence_id=f"ev_{uuid.uuid4().hex[:8]}",
+                                content_summary=str(getattr(r_res, "summary", "") or "")[:400] or "Retrieved web sources.",
+                                source_ref=str(getattr(sources[0], "url", "") or sources[0]),
+                                collection_method="web_research",
+                                evidence_type=EvidenceType.OBSERVATION,
+                                hypothesis_id=hyps[0].hypothesis_id if hyps else "h1",
+                                relationship="inconclusive",
+                                source_reliability="medium",
+                                verified=False,
+                            )
+                        ]
+                    except Exception:
+                        return []
+
+                res = runner.run(req, _adaptive_exec)
                 final_st = STATUS_CANCELLED if res.termination_status == "cancelled" else (
                     STATUS_COMPLETED_VERIFIED if res.resolved_verified else STATUS_BLOCKED
                 )
@@ -337,6 +379,7 @@ class LiveTestingSessionManager:
                     verification_status="independently_verified" if res.resolved_verified else res.termination_status,
                     strategy="adaptive_investigation",
                     model_provider=provider_label,
+                    tools_invoked=sorted(avail_tools),
                     strategy_switches=len(res.strategy_switches),
                     output_text=res.termination_reason,
                     trace=list(res.trace),
@@ -344,10 +387,46 @@ class LiveTestingSessionManager:
                 )
 
             if mode == MODE_RESEARCH_INVESTIGATION:
+                research_engine = getattr(self.orchestrator, "_research_engine", None)
+                retrieved_sources: List[str] = []
+
+                def _research_probe(plan, hyps):
+                    if research_engine is None:
+                        return {
+                            "evidence_kind": "observational",
+                            "supports_hypothesis": None,
+                            "observed_summary": "ResearchEngine is unavailable; no external probe executed.",
+                        }
+                    try:
+                        r_res = research_engine.research(task)
+                        sources = list(getattr(r_res, "sources", None) or [])
+                        for s in sources[:5]:
+                            u = str(getattr(s, "url", "") or s)
+                            if u:
+                                retrieved_sources.append(u)
+                        if not sources:
+                            return {
+                                "evidence_kind": "observational",
+                                "supports_hypothesis": None,
+                                "observed_summary": "Web research returned 0 usable sources.",
+                            }
+                        return {
+                            "evidence_kind": "observational",
+                            "supports_hypothesis": None,
+                            "observed_summary": str(getattr(r_res, "summary", "") or "")[:500],
+                            "sources": list(retrieved_sources),
+                        }
+                    except Exception as exc:
+                        return {
+                            "evidence_kind": "observational",
+                            "supports_hypothesis": None,
+                            "observed_summary": f"Research probe failed honestly: {exc}",
+                        }
+
                 res = self.orchestrator.run_scientific_investigation(
                     task,
-                    candidates=[ExperimentCandidate("c1", "Read-only evidence check", "observation", {"h1": "a", "h2": "b"})],
-                    evidence_executor=lambda p, h: {"evidence_kind": "observational", "supports_hypothesis": None, "observed_summary": "No live external probe executed."},
+                    candidates=[ExperimentCandidate("c1", "Read-only web research evidence check", "observation", {"h1": "a", "h2": "b"})],
+                    evidence_executor=_research_probe,
                 )
                 return LiveTestRecord(
                     record_id=rid,
@@ -358,7 +437,9 @@ class LiveTestingSessionManager:
                     verification_status=res.final_state.value,
                     strategy="scientific_investigation",
                     model_provider=provider_label,
-                    output_text=res.summary,
+                    tools_invoked=["web_research"] if research_engine is not None else [],
+                    evidence_obtained=retrieved_sources,
+                    output_text=res.termination_reason,
                     latency_s=round(time.monotonic() - t0, 4),
                 )
 

@@ -91,7 +91,27 @@ def diagnose_failure_category(
     permission_denied: bool = False,
     safety_blocked: bool = False,
 ) -> FailureDiagnosis:
-    """Classify a failure honestly into recoverable vs nonrecoverable."""
+    """Classify a failure honestly into recoverable vs nonrecoverable.
+
+    Delegates safety/permission/timeout/missing-info/dependency/provider
+    classification through canonical :func:`core.intelligence.error_handling.classify_error`
+    while preserving legacy ``FailureDiagnosis`` return shape and categories.
+    """
+    from core.intelligence.error_handling import (
+        ERR_APP_NOT_INSTALLED,
+        ERR_APPROVAL_REQUIRED,
+        ERR_CAPABILITY_UNAVAILABLE,
+        ERR_INVALID_ARGS,
+        ERR_MISSING_INFO,
+        ERR_PARTIAL_COMPLETION,
+        ERR_PERMISSION_DENIED,
+        ERR_PROVIDER_UNAVAILABLE,
+        ERR_TIMEOUT,
+        ERR_TOOL_RESOLUTION,
+        ERR_VERIFICATION_FAILURE,
+        classify_error,
+    )
+
     low = (error_text or "").lower()
     st = (status or "").lower()
 
@@ -107,60 +127,52 @@ def diagnose_failure_category(
             error_text or "Explicit user permission/approval required.",
             "request_user_approval", "clarify_missing_info",
         )
-    if "timeout" in low or st == "timeout":
-        return FailureDiagnosis(
-            FAIL_TIMEOUT, True,
-            error_text or "Operation timed out.",
-            "bounded_retry_or_fallback", "retry_or_fallback_tool",
-        )
-    if "missing" in low and ("info" in low or "clarif" in low or "unknown" in low):
-        return FailureDiagnosis(
-            FAIL_MISSING_INFO, True,
-            error_text or "Required information is missing.",
-            "ask_clarification", "clarify_missing_info",
-        )
     if "misinterpret" in low or "wrong goal" in low:
         return FailureDiagnosis(
             FAIL_GOAL_MISINTERPRET, True,
             error_text or "Goal interpretation needs refinement.",
             "reinterpret_goal", "clarify_missing_info",
         )
-    if "not installed" in low or "no module named" in low or "dependency" in low:
+    if "no module named" in low or "dependency" in low:
         return FailureDiagnosis(
             FAIL_ENV_DEPENDENCY, False,
             error_text or "Required environment dependency missing.",
             "report_missing_dependency", "clarify_missing_info",
         )
-    if "unavailable" in low or "not registered" in low or "tool_down" in low:
-        return FailureDiagnosis(
-            FAIL_TOOL_UNAVAILABLE, True,
-            error_text or "Requested tool unavailable.",
-            "switch_to_alternative_tool", "retry_or_fallback_tool",
-        )
-    if "provider" in low or "ollama" in low or "openai" in low or "quota" in low:
+    if "provider" in low or "openai" in low or "ollama" in low:
         return FailureDiagnosis(
             FAIL_PROVIDER, True,
             error_text or "AI provider call failed.",
             "switch_provider_or_report", "retry_or_fallback_tool",
         )
-    if "invalid" in low or "malformed" in low or "json" in low:
+    if "malformed" in low or "json" in low:
         return FailureDiagnosis(
             FAIL_INVALID_OUTPUT, True,
             error_text or "Tool returned invalid output.",
             "retry_or_validate", "verify_before_report",
         )
-    if st == "partial" or "partial" in low:
-        return FailureDiagnosis(
-            FAIL_PARTIAL_EXECUTION, True,
-            error_text or "Execution completed only partially.",
-            "preserve_progress_and_continue", "evidence_first",
-        )
-    if "verification" in low or "unverified" in low:
-        return FailureDiagnosis(
-            FAIL_VERIFICATION, True,
-            error_text or "Independent verification did not confirm outcome.",
-            "run_independent_check", "verify_before_report",
-        )
+
+    canon = classify_error(status=st, error_text=error_text)
+    if canon.category == ERR_PERMISSION_DENIED:
+        return FailureDiagnosis(FAIL_PERMISSION_DENIED, False, canon.message, "request_user_approval", "clarify_missing_info")
+    if canon.category == ERR_APPROVAL_REQUIRED:
+        return FailureDiagnosis(FAIL_PERMISSION_DENIED, False, canon.message, "request_user_approval", "clarify_missing_info")
+    if canon.category == ERR_TIMEOUT:
+        return FailureDiagnosis(FAIL_TIMEOUT, canon.retry_safe, canon.message, "bounded_retry_or_fallback", "retry_or_fallback_tool")
+    if canon.category == ERR_MISSING_INFO:
+        return FailureDiagnosis(FAIL_MISSING_INFO, True, canon.message, "ask_clarification", "clarify_missing_info")
+    if canon.category == ERR_APP_NOT_INSTALLED:
+        return FailureDiagnosis(FAIL_ENV_DEPENDENCY, False, canon.message, "report_missing_dependency", "clarify_missing_info")
+    if canon.category in (ERR_CAPABILITY_UNAVAILABLE, ERR_TOOL_RESOLUTION):
+        return FailureDiagnosis(FAIL_TOOL_UNAVAILABLE, True, canon.message, "switch_to_alternative_tool", "retry_or_fallback_tool")
+    if canon.category == ERR_PROVIDER_UNAVAILABLE:
+        return FailureDiagnosis(FAIL_PROVIDER, canon.retry_safe, canon.message, "switch_provider_or_report", "retry_or_fallback_tool")
+    if canon.category == ERR_INVALID_ARGS:
+        return FailureDiagnosis(FAIL_INVALID_OUTPUT, False, canon.message, "retry_or_validate", "verify_before_report")
+    if canon.category == ERR_PARTIAL_COMPLETION:
+        return FailureDiagnosis(FAIL_PARTIAL_EXECUTION, True, canon.message, "preserve_progress_and_continue", "evidence_first")
+    if canon.category == ERR_VERIFICATION_FAILURE or "verification" in low or "unverified" in low:
+        return FailureDiagnosis(FAIL_VERIFICATION, True, canon.message, "run_independent_check", "verify_before_report")
     return FailureDiagnosis(
         FAIL_STRATEGY, True,
         error_text or "Current strategy did not succeed.",
