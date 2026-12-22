@@ -19,6 +19,10 @@ from core.intelligence.providers.base import AIMessage
 DEFAULT_MEMORY_CHAR_BUDGET = 1800
 
 
+import logging
+
+_logger = logging.getLogger(__name__)
+
 _SYNTHETIC_TEST_STUBS = frozenset({
     "research test topic.",
     "research test topic",
@@ -27,6 +31,14 @@ _SYNTHETIC_TEST_STUBS = frozenset({
     "summary.",
     "source two info.",
 })
+
+# Topics known to pollute stale history when unrelated questions are asked.
+_STALE_RESEARCH_MARKERS = (
+    "solid-state batter",
+    "lithium-air batter",
+    "sodium-ion batter",
+    "battery technolog",
+)
 
 
 class ContextAssembler:
@@ -147,9 +159,15 @@ class ContextAssembler:
     # -- context assembly --------------------------------------------------
 
     def _history_messages(
-        self, raw_history: List[dict], limit: int
+        self,
+        raw_history: List[dict],
+        limit: int,
+        current_query: str = "",
     ) -> List[AIMessage]:
         messages: List[AIMessage] = []
+        q_low = (current_query or "").lower()
+        query_wants_battery = any(k in q_low for k in ("batter", "lithium", "sodium", "solid-state", "solid state"))
+        filtered_count = 0
         for item in raw_history[-limit:]:
             if not isinstance(item, dict):
                 continue
@@ -160,9 +178,19 @@ class ContextAssembler:
             if not isinstance(content, str) or not content.strip():
                 continue
             cleaned = content.strip()
-            if cleaned.lower() in _SYNTHETIC_TEST_STUBS:
+            low = cleaned.lower()
+            if low in _SYNTHETIC_TEST_STUBS:
+                filtered_count += 1
+                continue
+            if not query_wants_battery and any(m in low for m in _STALE_RESEARCH_MARKERS):
+                filtered_count += 1
                 continue
             messages.append(AIMessage(role=role, content=cleaned))
+        if filtered_count:
+            _logger.debug(
+                "[Context] history_kept=%d history_filtered=%d query_len=%d",
+                len(messages), filtered_count, len(current_query or ""),
+            )
         return messages
 
     def assemble(
@@ -222,7 +250,7 @@ class ContextAssembler:
 
         # Recent conversation history (short-term context).
         raw_history = self._get_recent_messages(history_limit)
-        messages.extend(self._history_messages(raw_history, history_limit))
+        messages.extend(self._history_messages(raw_history, history_limit, current_query=user_message))
 
         # Current user message.
         messages.append(AIMessage(role="user", content=user_message))

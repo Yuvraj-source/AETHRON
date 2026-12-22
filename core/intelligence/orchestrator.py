@@ -484,7 +484,13 @@ class AethronOrchestrator:
         # Simple greetings are answered without involving the model so
         # identity and personality stay deterministic and cheap.
         if is_greeting(user_message):
-            response = greeting_response()
+            from core.intelligence.identity import AKARI_GREETING_RESPONSE
+            low_g = user_message.lower()
+            response = (
+                AKARI_GREETING_RESPONSE
+                if ("akari" in low_g or "wassup" in low_g or "wazzup" in low_g or "what's up" in low_g or "whats up" in low_g)
+                else greeting_response()
+            )
             self._record_interaction(user_message, response)
             self.conversation.record_assistant(response)
             self._record_trace(
@@ -498,6 +504,37 @@ class AethronOrchestrator:
                 evidence_kind="deterministic",
             )
             return response
+
+        # Explicit local clock query (always answered accurately without LLM guessing).
+        low_clean = re.sub(r"^(?:hey|hi|hello)\s+(?:akari|aethron)[,! ]+", "", user_message.strip(), flags=re.IGNORECASE).strip()
+        if re.fullmatch(r"what(?:'s|\s+is)\s+the\s+time\??|what\s+time\s+is\s+it\??|tell\s+me\s+the\s+time\.?", low_clean, re.IGNORECASE):
+            from datetime import datetime as _dt
+            now_str = _dt.now().strftime("%I:%M %p").lstrip("0")
+            response = f"It's {now_str}, Master Yuvi."
+            self._record_interaction(user_message, response)
+            self.conversation.record_user(user_message)
+            self.conversation.record_assistant(response)
+            self._record_trace(
+                path="clock_fast_path",
+                intent="system_info",
+                strategy="deterministic_clock",
+                provider="none",
+                model="",
+                status="completed_verified",
+                verified=True,
+                evidence_kind="system_clock",
+            )
+            return response
+
+        # Direct user-directed browser/app execution (honest status reporting, never LLM roleplay!).
+        if re.match(r"^(?:open|launch|go\s+to|search\s+youtube|play\s+on\s+youtube|search\s+(?:the\s+web|google|browser))\b", low_clean, re.IGNORECASE):
+            direct_resp = self._try_direct_user_action(low_clean)
+            if direct_resp is not None:
+                self._record_interaction(user_message, direct_resp)
+                self.conversation.record_user(user_message)
+                self.conversation.record_assistant(direct_resp)
+                self._last_response = direct_resp
+                return direct_resp
 
         # Explicit mission lifecycle commands (status/list/resume/pause/cancel/
         # approve/recover/why-blocked) are handled by Core directly without
@@ -1535,6 +1572,79 @@ class AethronOrchestrator:
             "verified": res.verified,
         })
         return res
+
+    def _try_direct_user_action(self, command: str) -> Optional[str]:
+        """Execute clear user-directed open/search commands with honest status reporting.
+
+        Never fabricates success or claims playback/page contents were verified
+        unless independently confirmed. Always preserves WhatsApp exclusion.
+        """
+        from core.automation.user_directed import (
+            execute_user_directed_action,
+            is_whatsapp_target,
+            plan_user_directed_action,
+        )
+        from core.automation.windows_apps import launch_windows_app, open_url_in_default_browser
+
+        if is_whatsapp_target(command):
+            self._record_trace(
+                path="direct_action", intent="automation", strategy="policy_block",
+                provider="none", model="", status="blocked_policy", verified=False,
+                evidence_kind="whatsapp_exclusion",
+            )
+            return "[blocked_policy] WhatsApp is strictly excluded from AETHRON automation. Please use WhatsApp manually."
+
+        low = command.strip().lower().rstrip(".!?")
+        # Direct YouTube homepage open ("open youtube" / "go to youtube")
+        if low in ("open youtube", "go to youtube", "open youtube homepage", "launch youtube"):
+            wres = open_url_in_default_browser("https://www.youtube.com", approved=True)
+            if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                self._record_trace(
+                    path="direct_action", intent="automation", strategy="browser_launch",
+                    provider="none", model="", status="failed", verified=False,
+                    evidence_kind="browser_adapter",
+                )
+                return f"[failed] Could not open YouTube: {wres.error or wres.output}"
+            self._record_trace(
+                path="direct_action", intent="automation", strategy="browser_launch",
+                provider="none", model="", status="completed_unverified", verified=False,
+                evidence_kind="browser_launch_only",
+            )
+            return (
+                "[completed_unverified] Requested the browser to open YouTube (https://www.youtube.com). "
+                "Page load and content are not independently verified."
+            )
+
+        plan = plan_user_directed_action(command)
+        if plan.blocked:
+            self._record_trace(
+                path="direct_action", intent="automation", strategy="policy_block",
+                provider="none", model="", status="blocked_policy", verified=False,
+                evidence_kind="safety_policy",
+            )
+            return f"[blocked_policy] {plan.reason}"
+        if plan.status == "unsupported":
+            # Simple "open <app>" fallback via unified Windows app resolver.
+            m_app = re.match(r"^(?:open|launch)\s+(.+)$", low)
+            if m_app:
+                app_name = m_app.group(1).strip()
+                wres = launch_windows_app(app_name, approved=True)
+                if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                    return f"[failed] Could not open '{app_name}': {wres.error or wres.output}"
+                return (
+                    f"[completed_unverified] Launch requested for '{app_name}'. "
+                    "Window focus and interaction are not independently verified."
+                )
+            return None
+        if plan.requires_approval:
+            return f"[awaiting_approval] Explicit approval required: {plan.reason}"
+
+        res = execute_user_directed_action(plan, approved=True)
+        status = res.status or "completed_unverified"
+        if res.error:
+            return f"[{status}] {res.error}"
+        note = f" {res.verification_note}" if res.verification_note else ""
+        return f"[{status}] {res.output}{note}".strip()
 
     def run_user_directed_automation(
         self,

@@ -66,6 +66,18 @@ def init_goal_store(goal_store_path: Optional[Path] = None):
         return None, None, None, STORE_LOAD_FAILED, str(exc)
 
 
+VOICE_SESSION_IDLE_TIMEOUT_S = 25.0
+VOICE_SESSION_MAX_EMPTY_TURNS = 2
+EXIT_SESSION_PHRASES = (
+    "stop listening",
+    "go to sleep",
+    "goodbye",
+    "good night akari",
+    "end session",
+    "sleep mode",
+)
+
+
 def _timestamp() -> str:
     return datetime.now().strftime("%H:%M")
 
@@ -394,8 +406,12 @@ class DesktopController:
 
     # -- chat & conversation ---------------------------------------------
 
-    def send_message(self, text: str) -> Optional[threading.Thread]:
-        """Send a user message to ``AethronOrchestrator.process()`` off-thread."""
+    def send_message(self, text: str, *, origin: str = "text") -> Optional[threading.Thread]:
+        """Send a user message to ``AethronOrchestrator.process()`` off-thread.
+
+        When ``origin == "voice"``, the response is ALWAYS spoken audibly (if
+        TTS is available) even if global speech output is off for typed chat.
+        """
         message = (text or "").strip()
         if not message:
             return None
@@ -450,8 +466,12 @@ class DesktopController:
             else:
                 self._set_state(STATE_READY, "Ready")
 
-            if self.settings.voice_output_enabled and self._tts_available and not self._shutdown.is_set():
-                self.speak_text(reply)
+            should_speak = (origin == "voice") or self.settings.voice_output_enabled
+            if should_speak and self._tts_available and not self._shutdown.is_set():
+                t_tts = self.speak_text(reply)
+                if origin == "voice" and t_tts is not None:
+                    # Wait for TTS playback to finish before voice session reopens mic.
+                    t_tts.join(timeout=30.0)
 
         return self._spawn(_work, "aethron-chat")
 
@@ -637,17 +657,57 @@ class DesktopController:
                     self._shutdown.wait(0.25)
                     continue
 
-                # Wake phrase detected -> acknowledge and hand off cleanly to STT!
-                self._emit_voice_state("activated", 'Wake phrase detected — listening…')
-                if self.settings.voice_output_enabled and self._tts_available:
-                    t_ack = self.speak_text("Yes, Master Yuvi.")
+                # Wake phrase detected -> enter continuous multi-turn voice session!
+                print("[Voice:wake_detected] Wake phrase detected — starting active session.")
+                self._emit_voice_state("wake_detected", 'Wake phrase detected — active session started.')
+                if self._tts_available and not self._shutdown.is_set():
+                    t_ack = self.speak_text("I'm here, Master Yuvi.")
                     if t_ack is not None:
-                        t_ack.join(timeout=2.5)
-                t_cmd = self.start_listening(initial_audio=trailing)
-                if t_cmd is not None:
-                    t_cmd.join(timeout=25.0)
-                # Brief cool-down before returning to standby.
-                self._shutdown.wait(0.4)
+                        t_ack.join(timeout=4.0)
+
+                empty_turns = 0
+                pending_audio = trailing
+                session_start = datetime.now()
+                while self._wake_enabled.is_set() and not self._shutdown.is_set():
+                    idle_s = (datetime.now() - session_start).total_seconds()
+                    if empty_turns >= VOICE_SESSION_MAX_EMPTY_TURNS or idle_s >= VOICE_SESSION_IDLE_TIMEOUT_S * 6:
+                        print("[Voice:standby] Session idle timeout — returning to wake standby.")
+                        self._emit_voice_state("standby", "Session idle — back in wake standby.")
+                        break
+
+                    print("[Voice:listening] Listening for voice command...")
+                    transcript_holder: List[str] = []
+                    t_cmd = self.start_listening(
+                        initial_audio=pending_audio,
+                        origin="voice",
+                        transcript_out=transcript_holder,
+                    )
+                    pending_audio = None
+                    if t_cmd is not None:
+                        t_cmd.join(timeout=35.0)
+
+                    if not self._wake_enabled.is_set() or self._shutdown.is_set():
+                        break
+
+                    transcript = (transcript_holder[0] if transcript_holder else "").strip()
+                    if not transcript:
+                        empty_turns += 1
+                        continue
+
+                    empty_turns = 0
+                    session_start = datetime.now()
+                    low_t = transcript.lower().strip(" .!?")
+                    if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
+                        print("[Voice:standby] User ended voice session.")
+                        if self._tts_available:
+                            t_bye = self.speak_text("Standing by, Master Yuvi.")
+                            if t_bye is not None:
+                                t_bye.join(timeout=4.0)
+                        self._emit_voice_state("standby", "Returning to wake standby.")
+                        break
+
+                    # Brief pause so mic reopens cleanly after TTS finishes.
+                    self._shutdown.wait(0.2)
 
         self._wake_thread = self._spawn(_loop, "aethron-wake-standby")
         return self._wake_thread
@@ -704,6 +764,7 @@ class DesktopController:
         def _work() -> None:
             if self._shutdown.is_set() or my_gen != self._speak_gen:
                 return
+            prev_state = self.state
             self._busy_speak = True
             self._set_state(STATE_SPEAKING, "Speaking…")
             self._emit_voice_state("speaking", "Playing response via TTS…")
@@ -728,7 +789,10 @@ class DesktopController:
                     else:
                         self._emit_voice_state("idle", "Speech stopped or unavailable")
                     if not (self._busy_chat or self._busy_listen or self._busy_mission):
-                        self._set_state(STATE_READY, "Ready")
+                        if prev_state in (STATE_UNAVAILABLE, STATE_ERROR, STATE_WAITING_APPROVAL):
+                            self._set_state(prev_state, self._state_detail)
+                        else:
+                            self._set_state(STATE_READY, "Ready")
 
         return self._spawn(_work, "aethron-tts")
 
@@ -753,8 +817,14 @@ class DesktopController:
             pass
         self._emit_voice_state("stopping", "Stopping speech…")
 
-    def start_listening(self, initial_audio=None) -> Optional[threading.Thread]:
-        """Single-utterance capture (push-to-talk or wake-to-STT handoff)."""
+    def start_listening(
+        self,
+        initial_audio=None,
+        *,
+        origin: str = "voice",
+        transcript_out: Optional[List[str]] = None,
+    ) -> Optional[threading.Thread]:
+        """Single-utterance capture (push-to-talk or continuous voice session)."""
         if self._shutdown.is_set():
             return None
         if not self._stt_available:
@@ -822,7 +892,12 @@ class DesktopController:
                 return
 
             if transcript:
-                self.send_message(transcript)
+                if transcript_out is not None:
+                    transcript_out.append(transcript)
+                t_reply = self.send_message(transcript, origin=origin)
+                if origin == "voice" and t_reply is not None:
+                    # Wait for response + TTS completion before caller reopens mic.
+                    t_reply.join(timeout=60.0)
             else:
                 self._emit(
                     "system_message",
