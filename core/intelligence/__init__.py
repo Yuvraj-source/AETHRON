@@ -12,7 +12,14 @@ from .identity import (
     greeting_response,
     is_greeting,
 )
-from .orchestrator import AethronOrchestrator, get_default_orchestrator
+def __getattr__(name: str):
+    """Lazily import orchestrator symbols to avoid package-level circular imports."""
+    if name in ("AethronOrchestrator", "get_default_orchestrator"):
+        from . import orchestrator as _orchestrator
+
+        return getattr(_orchestrator, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AethronIdentity",
