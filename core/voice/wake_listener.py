@@ -22,17 +22,33 @@ WAKE_PHRASE = "hey akari"
 # Verified in-vocabulary phonetic aliases for vosk-model (since 'akari' is OOV in
 # vosk-model-small-en-us-0.15 and gets silently stripped from the grammar FST).
 WAKE_ALIASES = (
+    "hey akira",
     "hey a carrie",
     "hey a carry",
     "hey a curry",
+    "hey a corey",
     "hey are carry",
     "hey ah carry",
     "hey carrie",
     "hey carry",
     "hey carey",
     "hey curry",
+    "hey corey",
+    "hey kari",
+    "a carrie",
+    "a carry",
+    "a curry",
+    "a corey",
 )
-MIN_CONFIDENCE = 0.55
+# Single-word aliases matched ONLY when the utterance is standalone (no other words).
+SINGLE_WAKE_ALIASES = (
+    "akira",
+    "akari",
+    "curry",
+    "carrie",
+    "corey",
+)
+MIN_CONFIDENCE = 0.50
 
 _model = None
 _stop_event = threading.Event()
@@ -47,10 +63,28 @@ def _emit_status(on_status, stage: str, detail: str) -> None:
             pass
 
 
+def strip_unk_tokens(text: str) -> str:
+    """Remove Vosk ``[unk]`` tokens and normalize whitespace/case."""
+    tokens = [tok for tok in (text or "").lower().split() if tok and tok != "[unk]"]
+    return " ".join(tokens)
+
+
 def matches_wake_phrase(text: str) -> bool:
-    """Return True if ``text`` matches the canonical wake phrase or an alias."""
-    normalized = " ".join((text or "").lower().split())
-    return normalized == WAKE_PHRASE or normalized in WAKE_ALIASES
+    """Return True if ``text`` matches the canonical wake phrase or a verified alias.
+
+    Strips ``[unk]`` tokens so utterances like ``"hey a curry [unk]"``
+    (e.g. ``"Hey Akari, open YouTube"``) still wake reliably, while rejecting
+    unrelated speech (``"[unk]"`` -> empty string).
+    """
+    cleaned = strip_unk_tokens(text)
+    if not cleaned:
+        return False
+    if cleaned == WAKE_PHRASE or cleaned in WAKE_ALIASES:
+        return True
+    if cleaned in SINGLE_WAKE_ALIASES:
+        return True
+    padded = f" {cleaned} "
+    return any(f" {alias} " in padded for alias in (WAKE_PHRASE,) + WAKE_ALIASES)
 
 
 def stop() -> None:

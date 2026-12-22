@@ -375,6 +375,7 @@ class VoiceCompanionService:
             SAMPLE_RATE,
             WAKE_ALIASES,
             matches_wake_phrase,
+            strip_unk_tokens,
         )
 
         if not MODEL_PATH.exists():
@@ -436,19 +437,24 @@ class VoiceCompanionService:
                         if not recognizer.AcceptWaveform(raw):
                             continue
                         res = json.loads(recognizer.Result())
-                        heard = " ".join(res.get("text", "").lower().split())
-                        if not heard or heard == "[unk]":
+                        raw_heard = " ".join(res.get("text", "").lower().split())
+                        cleaned = strip_unk_tokens(raw_heard)
+                        if not cleaned:
                             continue
-                        words = res.get("result", [])
+                        words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
                         conf = sum(w.get("conf", 0) for w in words) / len(words) if words else 0
-                        if not matches_wake_phrase(heard) or conf < MIN_CONFIDENCE:
+                        print(f"[Wake:heard] raw={raw_heard!r} cleaned={cleaned!r} conf={conf:.2f}")
+                        if not matches_wake_phrase(raw_heard):
+                            continue
+                        if conf < MIN_CONFIDENCE:
+                            print(f"[Wake:rejected] low confidence ({conf:.2f} < {MIN_CONFIDENCE:.2f})")
                             continue
 
                         # Wake detected! Stream STAYS OPEN continuously!
                         with self._lock:
                             self._session_active = True
                             self._last_wake_at = datetime.now().strftime("%H:%M:%S")
-                        self._set_state(STATE_WAKE_DETECTED, f'Wake phrase detected ({heard!r}, conf={conf:.2f}).')
+                        self._set_state(STATE_WAKE_DETECTED, f'Wake phrase detected ({cleaned!r}, conf={conf:.2f}).')
 
                         # Speak wake ack (drain mic queue after playback so Akari never hears herself).
                         self._set_state(STATE_SPEAKING, "Acknowledging wake phrase.")
@@ -672,8 +678,52 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--stop", action="store_true", help="Stop running background service")
     parser.add_argument("--enable-startup", action="store_true", help="Enable Windows login startup")
     parser.add_argument("--disable-startup", action="store_true", help="Disable Windows login startup")
+    parser.add_argument("--test-mic", action="store_true", help="Run live 10s microphone level meter & wake-phrase diagnostic")
     parser.add_argument("--port", type=int, default=DEFAULT_IPC_PORT, help="Localhost IPC port")
     args = parser.parse_args(argv)
+
+    if args.test_mic:
+        import queue as _q
+        import numpy as np
+        from vosk import KaldiRecognizer, Model
+        from core.audio.audio_manager import open_input_stream
+        from core.voice.wake_listener import (
+            MIN_CONFIDENCE, MODEL_PATH, SAMPLE_RATE, WAKE_ALIASES, matches_wake_phrase, strip_unk_tokens,
+        )
+        print("Loading Vosk wake model...")
+        m = Model(str(MODEL_PATH))
+        rec = KaldiRecognizer(m, SAMPLE_RATE, json.dumps(list(WAKE_ALIASES) + ["[unk]"]))
+        rec.SetWords(True)
+        aq: "_q.Queue[bytes]" = _q.Queue(maxsize=40)
+        def _cb(indata, frames, ti, st):
+            try:
+                aq.put_nowait(bytes(indata))
+            except _q.Full:
+                pass
+        print('Live mic & wake test (10 seconds) — say "Hey Akari" or "Akari"...')
+        t0 = time.monotonic()
+        with open_input_stream(samplerate=SAMPLE_RATE, blocksize=1600, dtype="int16", channels=1, callback=_cb):
+            while time.monotonic() - t0 < 10.0:
+                try:
+                    raw = aq.get(timeout=0.25)
+                except _q.Empty:
+                    continue
+                arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+                bars = "#" * min(30, int(rms * 600))
+                if bars:
+                    print(f"  LEVEL rms={rms:.5f} |{bars:<30}|")
+                if rec.AcceptWaveform(raw):
+                    res = json.loads(rec.Result())
+                    raw_h = " ".join(res.get("text", "").lower().split())
+                    cl = strip_unk_tokens(raw_h)
+                    if cl:
+                        ws = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
+                        cf = sum(w.get("conf", 0) for w in ws) / len(ws) if ws else 0
+                        hit = matches_wake_phrase(raw_h) and cf >= MIN_CONFIDENCE
+                        print(f"  [FINAL] raw={raw_h!r} cleaned={cl!r} conf={cf:.2f} WAKE={hit}")
+        print("Live mic & wake test complete.")
+        return 0
 
     client = CompanionClient(port=args.port)
     if args.enable_startup:
