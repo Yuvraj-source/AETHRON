@@ -19,6 +19,21 @@ from typing import Deque, List, Optional
 
 _logger = logging.getLogger(__name__)
 
+_MEMORY_CUE_RE = re.compile(
+    r"\b(?:i\s+am|i'm|i\s+prefer|i\s+like|i\s+love|i\s+hate|i\s+dislike|i\s+use|"
+    r"i\s+work|i\s+live|i\s+want|i\s+need|i\s+plan|i\s+decided|i\s+switched|"
+    r"i\s+build|i\s+built|i\s+started|i\s+finished|my\s+\w+|remember|save\s+this|"
+    r"note\s+that|don't\s+forget|call\s+me|prefer\s+to|my\s+goal|my\s+project)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_extract_memories(user_message: str, intent: Optional[str] = None) -> bool:
+    """Return True only when a user message may contain durable personal facts."""
+    if intent == "memory_request":
+        return True
+    return bool(_MEMORY_CUE_RE.search(user_message or ""))
+
 from core.intelligence.clarification import ClarificationHandler
 from core.intelligence.cognitive import (
     CognitiveDecision,
@@ -751,16 +766,19 @@ class AethronOrchestrator:
         self.conversation.record_user(user_message)
         self.conversation.record_assistant(content)
 
-        # Extract durable user-stated facts if the provider supports it.
-        try:
-            if AIProviderCapability.MEMORY_EXTRACTION in provider.capabilities:
-                provider.extract_memories(user_message)
-        except ProviderCapabilityError:
-            # Provider cannot extract memories; conversation continues.
-            pass
-        except Exception:
-            # Memory extraction must never break the main conversation.
-            pass
+        # Extract durable user-stated facts ONLY when the message contains
+        # memory-worthy personal/project/preference cues (Phase 10.8: avoids a
+        # redundant ~15s synchronous LLM call on pure factual/math questions).
+        if _should_extract_memories(user_message, intent_result.intent if "intent_result" in locals() else None):
+            try:
+                if AIProviderCapability.MEMORY_EXTRACTION in provider.capabilities:
+                    provider.extract_memories(user_message)
+            except ProviderCapabilityError:
+                # Provider cannot extract memories; conversation continues.
+                pass
+            except Exception as exc:
+                # Memory extraction must never break the main conversation.
+                _logger.debug("extract_memories() failed: %s", exc)
 
         self._last_response = content
         return content
