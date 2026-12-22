@@ -38,9 +38,9 @@ CORE_MINIMIZED_MS = 350
 MISSION_POLL_MS = 15000
 
 WELCOME_PROMPTS = (
-    "Plan a workflow to check my system status",
-    "What missions are running?",
-    "In two sentences, who are you and how do you keep actions safe?",
+    "What can you help me with today?",
+    "Search YouTube for relaxing instrumental music",
+    "What are my current goals and tasks?",
 )
 
 
@@ -226,13 +226,13 @@ class AethronDesktopApp:
         self._nav_labels: Dict[str, tuple[tk.Label, tk.Label, tk.Frame]] = {}
 
         tk.Frame(self.rail, bg=p.bg_sidebar, height=18).pack(fill="x")
+        # Phase 10.16: Calm, minimal primary navigation (4 core destinations).
+        # Technical/specialist panels (Voice Studio, Camera, Diagnostics) remain
+        # mounted and accessible via Settings -> Tools & Diagnostics.
         for key, icon, caption in (
-            ("chat", "◈", "Chat"),
-            ("missions", "◎", "Missions"),
-            ("intelligence", "◇", "Intel"),
-            ("voice", "◉", "Voice"),
-            ("camera", "◫", "Camera"),
-            ("testing", "🧪", "Test"),
+            ("chat", "◈", "Home"),
+            ("missions", "◎", "Activity"),
+            ("intelligence", "◇", "Memory"),
             ("settings", "⚙", "Settings"),
         ):
             self._build_nav_item(key, icon, caption)
@@ -923,9 +923,33 @@ class AethronDesktopApp:
         ).pack(side="left")
         tk.Label(
             cc,
-            text="Enter: Send   ·   Shift+Enter: Newline   ·   Ctrl+L: Clear view   ·   Ctrl+R: Refresh missions\nClearing conversation does not delete saved long-term memories.",
+            text="Enter: Send   ·   Shift+Enter: Newline   ·   Ctrl+L: Clear view   ·   Ctrl+R: Refresh activity\nClearing conversation does not delete saved long-term memories.",
             font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_card, justify="left", anchor="w",
         ).pack(anchor="w")
+
+        # Tools & Diagnostics card (relocated secondary/technical panels)
+        tc = tk.Frame(col, bg=p.bg_card, padx=20, pady=16)
+        tc.pack(fill="x", pady=(12, 0))
+        tk.Label(
+            tc, text="TOOLS & DIAGNOSTICS",
+            font=(FONT_FAMILY, 8, "bold"), fg=p.text_muted, bg=p.bg_card,
+        ).pack(anchor="w", pady=(0, 8))
+        tr_tools = tk.Frame(tc, bg=p.bg_card)
+        tr_tools.pack(fill="x")
+        self._make_btn(
+            tr_tools, "Voice Studio", lambda: self._select_view("voice"), padx=14, pady=6
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            tr_tools, "Camera & Vision", lambda: self._select_view("camera"), padx=14, pady=6
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            tr_tools, "Live Diagnostics", lambda: self._select_view("testing"), padx=14, pady=6
+        ).pack(side="left")
+        tk.Label(
+            tc,
+            text="Advanced controls are kept here so the main Home screen stays calm and voice-first.",
+            font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_card, justify="left", anchor="w",
+        ).pack(anchor="w", pady=(8, 0))
 
     # -- message rendering -----------------------------------------------
 
