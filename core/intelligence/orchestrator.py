@@ -1536,6 +1536,41 @@ class AethronOrchestrator:
         })
         return res
 
+    def run_user_directed_automation(
+        self,
+        command: str,
+        *,
+        approved: bool = False,
+        send_approved: bool = False,
+        cancelled: bool = False,
+        browser_opener=None,
+        launcher=None,
+        process_checker=None,
+    ):
+        """Plan and safely execute a user-directed desktop/browser action (Phase 10.13)."""
+        from core.automation.user_directed import (
+            execute_user_directed_action,
+            plan_user_directed_action,
+        )
+
+        plan = plan_user_directed_action(command)
+        res = execute_user_directed_action(
+            plan,
+            approved=approved,
+            send_approved=send_approved,
+            cancelled=cancelled,
+            browser_opener=browser_opener,
+            launcher=launcher,
+            process_checker=process_checker,
+        )
+        self._cognitive_trace.append({
+            "kind": "user_directed_automation",
+            "action_kind": res.action_kind,
+            "status": res.status,
+            "verified": res.verified,
+        })
+        return res
+
     def __repr__(self) -> str:
         provider_name = self.provider.name if self.provider else "default"
         return f"AethronOrchestrator(provider={provider_name!r})"

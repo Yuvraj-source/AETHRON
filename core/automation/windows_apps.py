@@ -38,6 +38,12 @@ _LEADING_VERB_RE = re.compile(r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+|wou
 # Blocked unrestricted shell binaries.
 _BLOCKED_SHELLS = frozenset({"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "wt", "wt.exe"})
 
+# Strictly excluded applications/domains (Phase 10.13: WhatsApp hard exclusion).
+_EXCLUDED_APP_RE = re.compile(
+    r"(?:\bwhats\s*app\b|web\.whatsapp\.com|\bwa\.me\b|\bwhatsapp\.exe\b|whatsapp://)",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class AppIdentity:
@@ -464,6 +470,8 @@ def resolve_windows_application(
         return AppResolution(app_name=raw, kind="unknown", availability_status="unknown", found=False, reason="Empty application name.")
     if low in _BLOCKED_SHELLS:
         return AppResolution(app_name=raw, kind="blocked", availability_status="blocked_shell", found=False, reason="Unrestricted shell launch is blocked by safety policy.")
+    if _EXCLUDED_APP_RE.search(name or "") or _EXCLUDED_APP_RE.search(raw):
+        return AppResolution(app_name=raw, kind="blocked", availability_status="blocked_whatsapp_policy", found=False, reason="WhatsApp is strictly excluded from AETHRON automation.")
 
     # Special AETHRON desktop launcher resolution.
     if low == "aethron":
@@ -685,6 +693,11 @@ def open_url_in_default_browser(
         return WindowsActionResult(
             action_kind="open_browser", target=target_label, status="approval_required",
             error=f"Explicit user approval required to open '{target_label}'.",
+        )
+    if _EXCLUDED_APP_RE.search(url or "") or (browser and _EXCLUDED_APP_RE.search(browser)):
+        return WindowsActionResult(
+            action_kind="open_browser", target=url, status="blocked_whatsapp_policy",
+            error="WhatsApp is strictly excluded from AETHRON automation.",
         )
     parsed = urlparse(url or "")
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
