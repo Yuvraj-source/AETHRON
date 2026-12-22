@@ -1,4 +1,4 @@
-﻿"""Voice engine for AETHRON text-to-speech playback.
+"""Voice engine for AETHRON text-to-speech playback.
 
 Renders Core-produced text to speech through the existing Piper TTS
 integration when available, with a pyttsx3 (Windows SAPI5) fallback so
@@ -19,10 +19,14 @@ identity, intelligence, memory, or permissions.
 from __future__ import annotations
 
 import enum
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
+from typing import Optional
 
 try:
     import sounddevice as sd
@@ -156,20 +160,33 @@ def _apply_mode(eng, mode: VoiceMode) -> None:
             break
 
 
+def _resolve_piper_binary() -> Optional[str]:
+    """Locate Piper TTS executable inside the active venv first, then PATH."""
+    py_dir = Path(sys.executable).resolve().parent
+    for name in ("piper.exe", "piper"):
+        candidate = py_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("piper")
+
+
 def _piper_available() -> bool:
-    """Return True when the Piper TTS binary is on PATH."""
-    try:
-        subprocess.run(
-            ["piper", "--help"],
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        return True
-    except FileNotFoundError:
-        return False
-    except Exception:
-        return False
+    """Return True when the Piper TTS binary and voice model are available."""
+    return _resolve_piper_binary() is not None and VOICE_MODEL.exists()
+
+
+def tts_backend_name() -> str:
+    """Return the name of the real usable TTS backend, or 'unavailable'."""
+    if _TTS_DEPS_AVAILABLE:
+        return "pyttsx3 (Windows SAPI5)"
+    if _AUDIO_DEPS_AVAILABLE and _piper_available():
+        return f"Piper TTS ({VOICE_MODEL.name})"
+    return "unavailable"
+
+
+def is_tts_available() -> bool:
+    """Return True when either pyttsx3 or Piper TTS is genuinely usable."""
+    return tts_backend_name() != "unavailable"
 
 
 def _process_audio(audio, sample_rate):
@@ -305,10 +322,11 @@ def speak(text, mode=None) -> bool:
                     pass
 
         # --- Fallback backend: existing Piper TTS integration ---
+        piper_bin = _resolve_piper_binary()
         if (
             _AUDIO_DEPS_AVAILABLE
             and VOICE_MODEL.exists()
-            and _piper_available()
+            and piper_bin is not None
         ):
             try:
                 with tempfile.TemporaryDirectory() as temp_dir:
@@ -316,7 +334,7 @@ def speak(text, mode=None) -> bool:
 
                     subprocess.run(
                         [
-                            "piper",
+                            piper_bin,
                             "--model", str(VOICE_MODEL),
                             "--length_scale", VOICE_LENGTH_SCALE,
                             "--output_file", str(raw_file),
@@ -325,6 +343,7 @@ def speak(text, mode=None) -> bool:
                         text=True,
                         check=True,
                         capture_output=True,
+                        timeout=30,
                     )
 
                     audio, sample_rate = sf.read(
@@ -332,11 +351,24 @@ def speak(text, mode=None) -> bool:
                         dtype="float32",
                     )
 
-                    audio = _process_audio(audio, sample_rate)
+                    try:
+                        audio = _process_audio(audio, sample_rate)
+                    except Exception:
+                        pass
 
-                    return _play_with_interruption(audio, sample_rate)
-            except Exception:
-                pass
+                    # Play directly without opening the microphone during TTS
+                    # to avoid echo self-interruption and _MIC_LOCK deadlocks.
+                    sd.play(audio, sample_rate, blocking=False)
+                    stream = sd.get_stream()
+                    while stream is not None and stream.active:
+                        if _stop_event.is_set():
+                            sd.stop()
+                            return False
+                        time.sleep(0.05)
+                    sd.wait()
+                    return not _stop_event.is_set()
+            except Exception as exc:
+                print(f"[TTS error] Piper playback failed: {exc}")
 
         print(
             "[TTS skipped] No TTS backend available "

@@ -54,8 +54,8 @@ def _prepare_audio_for_whisper(audio):
     if peak >= 0.99:
         print("[STT notice] Microphone input clipping detected; consider lowering mic gain.")
         return np.clip(centered, -1.0, 1.0)
-    if 0.005 < peak < 0.35:
-        gain = min(0.75 / peak, 8.0)
+    if 0.0015 < peak < 0.35:
+        gain = min(0.75 / peak, 12.0)
         return np.clip(centered * gain, -1.0, 1.0)
     return centered
 

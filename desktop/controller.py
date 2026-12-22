@@ -188,10 +188,17 @@ class DesktopController:
                 and importlib.util.find_spec("sounddevice") is not None
             )
         )
-        self._tts_available = bool(
-            tts_speak is not None
-            or importlib.util.find_spec("pyttsx3") is not None
-        )
+        self._tts_backend = "injected" if tts_speak is not None else "unavailable"
+        if tts_speak is not None:
+            self._tts_available = True
+        else:
+            try:
+                from core.voice import voice_engine
+                self._tts_backend = voice_engine.tts_backend_name()
+                self._tts_available = voice_engine.is_tts_available()
+            except Exception:
+                self._tts_available = importlib.util.find_spec("pyttsx3") is not None
+                self._tts_backend = "pyttsx3 (Windows SAPI5)" if self._tts_available else "unavailable"
         if auto_start_wake and self._wake_available and self._stt_available:
             self.start_wake_standby()
 
@@ -276,9 +283,9 @@ class DesktopController:
                 else "Unavailable (missing faster-whisper / numpy / sounddevice)"
             ),
             "tts_note": (
-                "pyttsx3 (Windows SAPI5)"
+                self._tts_backend
                 if self._tts_available
-                else "Unavailable (pyttsx3 not installed)"
+                else "Unavailable (missing Piper model/binary and pyttsx3)"
             ),
             "voice_output_enabled": self.settings.voice_output_enabled,
             "voice_mode": self.settings.voice_mode,
@@ -817,17 +824,66 @@ class DesktopController:
 
         return self._spawn(_work, "aethron-tts")
 
+    def run_voice_diagnostics(self, *, probe_mic: bool = False) -> Dict[str, Any]:
+        """Return honest live status of mic, Vosk wake, Whisper STT, and TTS."""
+        info: Dict[str, Any] = {
+            "mic_candidates": [],
+            "mic_capture": None,
+            "wake_model_exists": False,
+            "wake_aliases": 0,
+            "stt_available": self._stt_available,
+            "tts_available": self._tts_available,
+            "tts_backend": self._tts_backend,
+            "error": "",
+        }
+        try:
+            from core.audio.audio_manager import _get_candidates, open_input_stream
+            cands = _get_candidates()
+            info["mic_candidates"] = [
+                {"priority": pr, "id": idx, "name": nm, "api": api}
+                for pr, idx, nm, api in cands
+            ]
+            if probe_mic and cands:
+                import numpy as np
+                chunks = []
+
+                def _cb(indata, frames, ti, st):
+                    chunks.append(bytes(indata))
+
+                with open_input_stream(
+                    samplerate=16000, blocksize=1600, dtype="int16", channels=1, callback=_cb
+                ):
+                    import time as _t
+                    _t.sleep(0.5)
+                raw = b"".join(chunks)
+                if raw:
+                    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    info["mic_capture"] = {
+                        "bytes": len(raw),
+                        "rms": round(float(np.sqrt(np.mean(arr * arr))), 5),
+                        "peak": round(float(np.max(np.abs(arr))), 5),
+                    }
+        except Exception as exc:
+            info["error"] = f"Mic error: {exc}"
+        try:
+            from core.voice.wake_listener import MODEL_PATH, WAKE_ALIASES
+            info["wake_model_exists"] = MODEL_PATH.exists()
+            info["wake_aliases"] = len(WAKE_ALIASES)
+        except Exception as exc:
+            info["error"] = (info["error"] + f" | Wake error: {exc}").strip(" |")
+        return info
+
     def test_voice_output(self) -> Optional[threading.Thread]:
         """Play a short test phrase through the real TTS backend."""
         if not self._tts_available:
             self._emit(
                 "system_message",
-                text="Voice output is unavailable (pyttsx3 not installed).",
+                text="Voice output is unavailable (neither Piper TTS nor pyttsx3 is ready).",
                 level="error",
                 time=_timestamp(),
             )
             return None
-        return self.speak_text("AETHRON voice output is online.")
+        return self.speak_text("I'm here, Master Yuvi. AETHRON voice output is online.")
 
     def stop_speaking(self) -> None:
         try:

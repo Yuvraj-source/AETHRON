@@ -1276,8 +1276,49 @@ class AethronDesktopApp:
         self._make_btn(
             vbtn_row, "Refresh Status", self._refresh_companion_status_ui,
             padx=12, pady=6,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            vbtn_row, "Test Mic (0.5s)", self._test_mic_from_ui,
+            padx=12, pady=6,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            vbtn_row, "Test TTS", self.controller.test_voice_output,
+            padx=12, pady=6,
         ).pack(side="left")
+        self.voice_diag_lbl = tk.Label(
+            vc, text="",
+            font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_card,
+            justify="left", anchor="w", wraplength=640,
+        )
+        self.voice_diag_lbl.pack(fill="x", pady=(8, 0))
         self._refresh_companion_status_ui()
+
+    def _test_mic_from_ui(self) -> None:
+        if hasattr(self, "voice_diag_lbl"):
+            self.voice_diag_lbl.configure(text="Probing microphone (0.5s)…")
+
+        def _probe():
+            diag = self.controller.run_voice_diagnostics(probe_mic=True)
+            cands = diag.get("mic_candidates") or []
+            mic_str = (
+                f"[{cands[0]['id']}] {cands[0]['name']} ({cands[0]['api']})"
+                if cands else "None detected"
+            )
+            cap = diag.get("mic_capture")
+            cap_str = (
+                f"captured {cap['bytes']}B, rms={cap['rms']}, peak={cap['peak']}"
+                if cap else (diag.get("error") or "no audio captured")
+            )
+            text = (
+                f"Mic: {mic_str} · {cap_str}\n"
+                f"Wake: {'Ready' if diag.get('wake_model_exists') else 'Missing'} ({diag.get('wake_aliases')} aliases) · "
+                f"STT: {'Ready' if diag.get('stt_available') else 'Missing'} · "
+                f"TTS: {diag.get('tts_backend')}"
+            )
+            self.root.after(0, lambda: self.voice_diag_lbl.configure(text=text) if not self._destroyed else None)
+
+        import threading
+        threading.Thread(target=_probe, daemon=True).start()
 
     def _toggle_windows_startup(self) -> None:
         from core.voice.windows_startup import disable_startup, enable_startup
