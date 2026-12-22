@@ -19,6 +19,16 @@ from core.intelligence.providers.base import AIMessage
 DEFAULT_MEMORY_CHAR_BUDGET = 1800
 
 
+_SYNTHETIC_TEST_STUBS = frozenset({
+    "research test topic.",
+    "research test topic",
+    "test summary.",
+    "test summary",
+    "summary.",
+    "source two info.",
+})
+
+
 class ContextAssembler:
     """Assembles provider messages from identity, memory, and history."""
 
@@ -149,7 +159,10 @@ class ContextAssembler:
                 continue
             if not isinstance(content, str) or not content.strip():
                 continue
-            messages.append(AIMessage(role=role, content=content.strip()))
+            cleaned = content.strip()
+            if cleaned.lower() in _SYNTHETIC_TEST_STUBS:
+                continue
+            messages.append(AIMessage(role=role, content=cleaned))
         return messages
 
     def assemble(

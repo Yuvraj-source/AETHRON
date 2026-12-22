@@ -19,7 +19,7 @@ from desktop.controller import DesktopController  # noqa: E402
 
 
 def main() -> None:
-    controller = DesktopController()
+    controller = DesktopController(auto_start_wake=True)
     app = AethronDesktopApp(controller=controller)
     app.run()
 

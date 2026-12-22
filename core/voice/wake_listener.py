@@ -19,10 +19,38 @@ MODEL_PATH = BASE_DIR / "core" / "voice" / "models" / "vosk-model"
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 4000
 WAKE_PHRASE = "hey akari"
-MIN_CONFIDENCE = 0.65
+# Verified in-vocabulary phonetic aliases for vosk-model (since 'akari' is OOV in
+# vosk-model-small-en-us-0.15 and gets silently stripped from the grammar FST).
+WAKE_ALIASES = (
+    "hey a carrie",
+    "hey a carry",
+    "hey a curry",
+    "hey are carry",
+    "hey ah carry",
+    "hey carrie",
+    "hey carry",
+    "hey carey",
+    "hey curry",
+)
+MIN_CONFIDENCE = 0.55
 
 _model = None
 _stop_event = threading.Event()
+
+
+def _emit_status(on_status, stage: str, detail: str) -> None:
+    print(f"[Wake:{stage}] {detail}")
+    if on_status is not None:
+        try:
+            on_status(stage, detail)
+        except Exception:
+            pass
+
+
+def matches_wake_phrase(text: str) -> bool:
+    """Return True if ``text`` matches the canonical wake phrase or an alias."""
+    normalized = " ".join((text or "").lower().split())
+    return normalized == WAKE_PHRASE or normalized in WAKE_ALIASES
 
 
 def stop() -> None:
@@ -35,27 +63,29 @@ def reset() -> None:
     _stop_event.clear()
 
 
-def wait_for_wake_word(*, return_trailing_audio: bool = False):
+def wait_for_wake_word(*, return_trailing_audio: bool = False, on_status=None):
     global _model
     reset()
 
     if not _VOSK_AVAILABLE or Model is None or KaldiRecognizer is None:
-        print(
-            "[Wake word skipped] vosk is not installed. "
-            "Wake-word detection is unavailable."
-        )
+        _emit_status(on_status, "unavailable", "vosk is not installed; wake-word detection is unavailable.")
+        return b"" if return_trailing_audio else None
+
+    if not MODEL_PATH.exists():
+        _emit_status(on_status, "unavailable", f"Vosk model not found at {MODEL_PATH}")
         return b"" if return_trailing_audio else None
 
     if _model is None:
-        print("AETHRON: Loading wake detection model...")
+        _emit_status(on_status, "loading", f"Loading wake detection model from {MODEL_PATH.name}...")
         _model = Model(str(MODEL_PATH))
 
-    # Restrict recognition vocabulary to the wake phrase ONLY.
-    # Unrestricted general speech is handled by faster-whisper in speech_to_text.py.
+    # Include verified in-vocabulary phonetic aliases plus [unk] so unrelated
+    # speech does not force-match the wake phrase and zero OOV warnings occur.
+    grammar = list(WAKE_ALIASES) + ["[unk]"]
     recognizer = KaldiRecognizer(
         _model,
         SAMPLE_RATE,
-        json.dumps([WAKE_PHRASE]),
+        json.dumps(grammar),
     )
     recognizer.SetWords(True)
 
@@ -71,7 +101,7 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False):
             except queue.Empty:
                 pass
 
-    print('\nAKARI STANDBY | Say "Hey Akari"')
+    _emit_status(on_status, "standby", 'AKARI STANDBY | Say "Hey Akari"')
 
     with open_input_stream(
         samplerate=SAMPLE_RATE,
@@ -91,8 +121,7 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False):
 
             result = json.loads(recognizer.Result())
             heard = " ".join(result.get("text", "").lower().split())
-
-            if heard != WAKE_PHRASE:
+            if not heard or heard == "[unk]":
                 continue
 
             words = result.get("result", [])
@@ -100,11 +129,16 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False):
                 sum(word.get("conf", 0) for word in words) / len(words)
                 if words else 0
             )
+            _emit_status(on_status, "heard", f"heard={heard!r} conf={confidence:.2f}")
 
-            if confidence < MIN_CONFIDENCE:
+            if not matches_wake_phrase(heard):
                 continue
 
-            print("\n>>> AKARI ACTIVATED <<<")
+            if confidence < MIN_CONFIDENCE:
+                _emit_status(on_status, "rejected", f"low confidence ({confidence:.2f} < {MIN_CONFIDENCE:.2f})")
+                continue
+
+            _emit_status(on_status, "activated", f">>> AKARI ACTIVATED (matched {heard!r}, conf={confidence:.2f}) <<<")
             if return_trailing_audio:
                 # Drain any audio buffered immediately after the wake phrase.
                 trailing = []
@@ -116,6 +150,7 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False):
                 return b"".join(trailing)
             return
 
+    _emit_status(on_status, "cancelled", "Standby cancelled.")
     return b"" if return_trailing_audio else None
 
 

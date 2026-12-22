@@ -296,12 +296,20 @@ class AethronDesktopApp:
         p = self.palette
         style.configure(
             "Sleek.Vertical.TScrollbar",
-            background=p.bg_card,
+            background=p.bg_elevated,
             troughcolor=p.bg_root,
             bordercolor=p.bg_root,
+            darkcolor=p.bg_elevated,
+            lightcolor=p.bg_card,
             arrowcolor=p.text_muted,
-            width=8,
+            width=9,
             relief="flat",
+        )
+        style.map(
+            "Sleek.Vertical.TScrollbar",
+            background=[("active", p.border), ("pressed", p.accent)],
+            troughcolor=[("!disabled", p.bg_root)],
+            arrowcolor=[("active", p.text_primary)],
         )
         style.configure(
             "Core.Horizontal.TProgressbar",
@@ -375,6 +383,64 @@ class AethronDesktopApp:
 
     # -- shell: rail + header + views ------------------------------------
 
+    def _load_shoji_banner_photo(self):
+        """Load the Light or Dark Japanese shoji decorative banner PNG."""
+        if not _PIL_AVAILABLE:
+            return None
+        from pathlib import Path
+        from PIL import Image, ImageTk
+
+        if not hasattr(self, "_shoji_banner_cache"):
+            self._shoji_banner_cache = {}
+        key = "light" if is_light_theme(self.palette) else "dark"
+        if key in self._shoji_banner_cache:
+            return self._shoji_banner_cache[key]
+        path = Path(__file__).resolve().parent / "assets" / f"shoji_banner_{key}.png"
+        if not path.is_file():
+            return None
+        try:
+            img = Image.open(path).convert("RGB")
+            photo = ImageTk.PhotoImage(img)
+            self._shoji_banner_cache[key] = photo
+            return photo
+        except Exception:
+            return None
+
+    def _make_japanese_banner(self, parent: tk.Misc, title: str, subtitle: str = "") -> tk.Canvas:
+        """Create a subtle Japanese shoji-lattice + sakura decorative strip for secondary screens."""
+        if not hasattr(self, "_japanese_banners"):
+            self._japanese_banners = []
+        canvas = tk.Canvas(
+            parent, height=42, bg=self.palette.bg_root, bd=0, highlightthickness=0,
+        )
+        self._japanese_banners.append((canvas, title, subtitle))
+        self._draw_japanese_banner(canvas, title, subtitle)
+        canvas.bind("<Configure>", lambda _e, c=canvas, t=title, s=subtitle: self._draw_japanese_banner(c, t, s))
+        return canvas
+
+    def _draw_japanese_banner(self, canvas: tk.Canvas, title: str, subtitle: str) -> None:
+        p = self.palette
+        canvas.delete("all")
+        canvas.configure(bg=p.bg_root)
+        photo = self._load_shoji_banner_photo()
+        if photo is not None:
+            canvas.create_image(0, 0, anchor="nw", image=photo)
+        w = max(canvas.winfo_width(), 640)
+        canvas.create_line(0, 40, w, 40, fill=p.accent_dim if is_light_theme(p) else p.accent_secondary, width=2)
+        canvas.create_text(
+            26, 20, anchor="w", text=f"❖  {title}",
+            font=(FONT_FAMILY, 11, "bold"), fill=p.text_primary,
+        )
+        if subtitle:
+            canvas.create_text(
+                w - 28, 20, anchor="e", text=subtitle,
+                font=(FONT_FAMILY, 8), fill=p.text_muted,
+            )
+
+    def _refresh_japanese_banners(self) -> None:
+        for canvas, title, subtitle in getattr(self, "_japanese_banners", []):
+            self._draw_japanese_banner(canvas, title, subtitle)
+
     def _build_shell(self) -> None:
         p = self.palette
 
@@ -442,6 +508,9 @@ class AethronDesktopApp:
             store_status=self.controller.goal_store_status,
             store_error=self.controller.goal_store_error,
         )
+        self._make_japanese_banner(
+            self.intelligence_panel, "Memory · Personal Knowledge", "Persistent goals, memories & insights"
+        ).pack(fill="x", side="top", before=self.intelligence_panel.winfo_children()[0]) if self.intelligence_panel.winfo_children() else None
         self._views["intelligence"] = self.intelligence_panel
         self.live_testing_panel = LiveTestingPanel(
             self.view_host,
@@ -621,9 +690,16 @@ class AethronDesktopApp:
 
         # Conversation Feed (hidden until first message)
         self.feed_frame = tk.Frame(view, bg=p.bg_root)
+        chat_banner = self._make_japanese_banner(
+            self.feed_frame, "Akari · Sanctuary Conversation", "Say \"Hey Akari\" or type below"
+        )
+        chat_banner.pack(fill="x", side="top")
+
+        feed_body = tk.Frame(self.feed_frame, bg=p.bg_root)
+        feed_body.pack(fill="both", expand=True)
 
         self.chat_text = tk.Text(
-            self.feed_frame,
+            feed_body,
             bg=p.bg_root,
             fg=p.text_primary,
             font=(FONT_FAMILY, 10),
@@ -639,7 +715,7 @@ class AethronDesktopApp:
             cursor="arrow",
         )
         scroll = ttk.Scrollbar(
-            self.feed_frame,
+            feed_body,
             orient="vertical",
             command=self.chat_text.yview,
             style="Sleek.Vertical.TScrollbar",
@@ -1015,16 +1091,18 @@ class AethronDesktopApp:
 
     def _build_settings_view(self) -> None:
         p = self.palette
-        view = tk.Frame(self.view_host, bg=p.bg_root, padx=28, pady=20)
+        view = tk.Frame(self.view_host, bg=p.bg_root)
         self._views["settings"] = view
 
-        col = tk.Frame(view, bg=p.bg_root)
-        col.pack(anchor="n", fill="x", padx=60)
+        self._make_japanese_banner(
+            view, "Settings · Sanctuary Preferences", "Light / Dark theme, provider & tools"
+        ).pack(fill="x", side="top")
 
-        tk.Label(
-            col, text="Settings",
-            font=(FONT_FAMILY, 16, "bold"), fg=p.text_primary, bg=p.bg_root,
-        ).pack(anchor="w", pady=(0, 14))
+        body = tk.Frame(view, bg=p.bg_root, padx=28, pady=18)
+        body.pack(fill="both", expand=True)
+
+        col = tk.Frame(body, bg=p.bg_root)
+        col.pack(anchor="n", fill="x", padx=60)
 
         # Provider card
         pc = tk.Frame(col, bg=p.bg_card, padx=20, pady=16)
@@ -1315,6 +1393,7 @@ class AethronDesktopApp:
                 panel.palette = p
 
         self._configure_styles()
+        self._refresh_japanese_banners()
         self.orb.set_palette(p, bg=p.bg_header)
         self.welcome_core.set_palette(p, bg=p.bg_root)
         self.voice_core.set_palette(p, bg=p.bg_root)

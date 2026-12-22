@@ -91,6 +91,9 @@ class DesktopController:
         stt_listen_once: Optional[Callable[..., str]] = None,
         stt_stop: Optional[Callable[[], None]] = None,
         stt_reset: Optional[Callable[[], None]] = None,
+        wake_wait_fn: Optional[Callable[..., Any]] = None,
+        wake_stop_fn: Optional[Callable[[], None]] = None,
+        auto_start_wake: bool = False,
         provider_factory: Optional[Callable[..., AIProvider]] = None,
         goal_store: Optional[Any] = None,
         goal_store_path: Optional[Path] = None,
@@ -139,6 +142,17 @@ class DesktopController:
         self._stt_listen_once = stt_listen_once
         self._stt_stop = stt_stop
         self._stt_reset = stt_reset
+        self._wake_wait_fn = wake_wait_fn
+        self._wake_stop_fn = wake_stop_fn
+        self._wake_available = bool(
+            wake_wait_fn is not None
+            or (
+                importlib.util.find_spec("vosk") is not None
+                and importlib.util.find_spec("sounddevice") is not None
+            )
+        )
+        self._wake_enabled = threading.Event()
+        self._wake_thread: Optional[threading.Thread] = None
 
         self.events: "queue.Queue[DesktopEvent]" = queue.Queue()
         self._state_lock = threading.Lock()
@@ -166,6 +180,8 @@ class DesktopController:
             tts_speak is not None
             or importlib.util.find_spec("pyttsx3") is not None
         )
+        if auto_start_wake and self._wake_available and self._stt_available:
+            self.start_wake_standby()
 
     # -- event & state helpers -------------------------------------------
 
@@ -570,6 +586,81 @@ class DesktopController:
 
         return speech_to_text.listen_once, speech_to_text.stop, speech_to_text.reset
 
+    def _resolve_wake(self):
+        if self._wake_wait_fn is not None:
+            return self._wake_wait_fn, self._wake_stop_fn
+        from core.voice import wake_listener
+
+        return wake_listener.wait_for_wake_word, wake_listener.stop
+
+    @property
+    def wake_standby_active(self) -> bool:
+        return bool(self._wake_enabled.is_set())
+
+    def start_wake_standby(self) -> Optional[threading.Thread]:
+        """Start background hands-free 'Hey Akari' wake-word standby loop."""
+        if self._shutdown.is_set() or not self._wake_available or not self._stt_available:
+            return None
+        if self._wake_enabled.is_set():
+            return self._wake_thread
+        self._wake_enabled.set()
+
+        def _on_status(stage: str, detail: str) -> None:
+            if stage in ("standby", "activated", "unavailable"):
+                self._emit_voice_state(stage, detail)
+
+        def _loop() -> None:
+            try:
+                wait_fn, _ = self._resolve_wake()
+            except Exception as exc:
+                self._wake_enabled.clear()
+                self._emit_voice_state("unavailable", f"Wake listener unavailable: {exc}")
+                return
+
+            while self._wake_enabled.is_set() and not self._shutdown.is_set():
+                # Avoid mic contention whenever STT, TTS, or chat is active.
+                if self._busy_listen or self._busy_speak or self._busy_chat:
+                    self._shutdown.wait(0.2)
+                    continue
+                try:
+                    trailing = wait_fn(return_trailing_audio=True, on_status=_on_status)
+                except TypeError:
+                    trailing = wait_fn(return_trailing_audio=True)
+                except Exception as exc:
+                    self._emit_voice_state("idle", f"Wake standby error: {exc}")
+                    self._shutdown.wait(1.0)
+                    continue
+
+                if not self._wake_enabled.is_set() or self._shutdown.is_set():
+                    break
+                if trailing is None:
+                    self._shutdown.wait(0.25)
+                    continue
+
+                # Wake phrase detected -> acknowledge and hand off cleanly to STT!
+                self._emit_voice_state("activated", 'Wake phrase detected — listening…')
+                if self.settings.voice_output_enabled and self._tts_available:
+                    t_ack = self.speak_text("Yes, Master.")
+                    if t_ack is not None:
+                        t_ack.join(timeout=2.5)
+                t_cmd = self.start_listening(initial_audio=trailing)
+                if t_cmd is not None:
+                    t_cmd.join(timeout=25.0)
+                # Brief cool-down before returning to standby.
+                self._shutdown.wait(0.4)
+
+        self._wake_thread = self._spawn(_loop, "aethron-wake-standby")
+        return self._wake_thread
+
+    def stop_wake_standby(self) -> None:
+        self._wake_enabled.clear()
+        try:
+            _, stop_fn = self._resolve_wake()
+            if stop_fn is not None:
+                stop_fn()
+        except Exception:
+            pass
+
     def set_voice_output(self, enabled: bool) -> None:
         self.settings.voice_output_enabled = bool(enabled)
         save_settings(self.settings, self.settings_path)
@@ -662,8 +753,8 @@ class DesktopController:
             pass
         self._emit_voice_state("stopping", "Stopping speech…")
 
-    def start_listening(self) -> Optional[threading.Thread]:
-        """Single-utterance push-to-talk capture (never auto-starts or loops)."""
+    def start_listening(self, initial_audio=None) -> Optional[threading.Thread]:
+        """Single-utterance capture (push-to-talk or wake-to-STT handoff)."""
         if self._shutdown.is_set():
             return None
         if not self._stt_available:
@@ -700,7 +791,13 @@ class DesktopController:
                 listen_fn, _, reset_fn = self._resolve_stt()
                 if reset_fn is not None:
                     reset_fn()
-                transcript = (listen_fn() or "").strip()
+                if initial_audio:
+                    try:
+                        transcript = (listen_fn(initial_audio=initial_audio) or "").strip()
+                    except TypeError:
+                        transcript = (listen_fn() or "").strip()
+                else:
+                    transcript = (listen_fn() or "").strip()
             except Exception as exc:
                 self._emit(
                     "system_message",
@@ -753,6 +850,7 @@ class DesktopController:
     def shutdown(self) -> None:
         """Stop active voice operations and owned proactive scheduler cleanly."""
         self._shutdown.set()
+        self.stop_wake_standby()
         if self.proactive_scheduler is not None:
             try:
                 self.proactive_scheduler.stop()

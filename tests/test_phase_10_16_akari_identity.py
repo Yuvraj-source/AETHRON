@@ -206,6 +206,85 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
             app._destroyed = True
             root.destroy()
 
+    def test_07_casual_greeting_wassup_and_synthetic_stub_filter(self) -> None:
+        from core.intelligence.context import ContextAssembler
+        from core.intelligence.identity import is_greeting
+
+        for g in ("Wassup?", "wassup", "What's up?", "whats up", "sup", "yo", "hey akari", "Good afternoon"):
+            self.assertTrue(is_greeting(g), f"Expected greeting match for {g!r}")
+        for non_g in ("Open Notepad", "What time is it?", "Research battery technologies"):
+            self.assertFalse(is_greeting(non_g), f"Did not expect greeting match for {non_g!r}")
+
+        class _StubMem:
+            def get_recent_messages(self, limit=12):
+                return [
+                    {"role": "user", "content": "Research test topic."},
+                    {"role": "assistant", "content": "Summary."},
+                    {"role": "user", "content": "Real question"},
+                ]
+
+        ca = ContextAssembler(memory_store=_StubMem())
+        msgs = ca.assemble("Next turn")
+        contents = [m.content for m in msgs]
+        self.assertNotIn("Research test topic.", contents)
+        self.assertNotIn("Summary.", contents)
+        self.assertIn("Real question", contents)
+
+    def test_08_wake_aliases_and_handsfree_command_handoff(self) -> None:
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from core.voice.wake_listener import WAKE_ALIASES, matches_wake_phrase
+        from desktop.controller import DesktopController
+
+        self.assertTrue(matches_wake_phrase("hey akari"))
+        self.assertTrue(matches_wake_phrase("Hey A Carrie"))
+        self.assertTrue(matches_wake_phrase("hey carry"))
+        self.assertFalse(matches_wake_phrase("hello world"))
+        self.assertGreaterEqual(len(WAKE_ALIASES), 5)
+
+        called = {"wake": 0, "stt_init": None, "proc": None}
+
+        def fake_wake(return_trailing_audio=True, on_status=None):
+            called["wake"] += 1
+            if called["wake"] == 1:
+                if on_status:
+                    on_status("activated", "simulated wake")
+                return b"\x00\x00\x01\x00"
+            time.sleep(0.05)
+            return None
+
+        def fake_stt(initial_audio=None):
+            called["stt_init"] = initial_audio
+            return "what time is it?"
+
+        fake_orch = MagicMock()
+        fake_orch.identity = SimpleNamespace(name="AETHRON", role="companion", created_by="Yuvi")
+        fake_orch.process.side_effect = lambda msg: (called.__setitem__("proc", msg) or "It is 5:30 PM.")
+
+        ctrl = DesktopController(
+            orchestrator=fake_orch,
+            wake_wait_fn=fake_wake,
+            wake_stop_fn=lambda: None,
+            stt_listen_once=fake_stt,
+            tts_speak=lambda text: True,
+            auto_start_wake=True,
+        )
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and called["proc"] is None:
+                time.sleep(0.05)
+            self.assertEqual(called["stt_init"], b"\x00\x00\x01\x00")
+            self.assertEqual(called["proc"], "what time is it?")
+        finally:
+            ctrl.shutdown()
+
+    def test_09_japanese_shoji_banners_exist_and_mount(self) -> None:
+        from pathlib import Path
+        assets = Path(__file__).resolve().parents[1] / "desktop" / "assets"
+        self.assertTrue((assets / "shoji_banner_light.png").is_file())
+        self.assertTrue((assets / "shoji_banner_dark.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

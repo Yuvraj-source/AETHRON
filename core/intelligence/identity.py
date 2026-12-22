@@ -139,7 +139,10 @@ GREETING_RESPONSE = (
 )
 
 _GREETING_PATTERN = re.compile(
-    r"(?:hi|hello|hey)[.! ]*|"
+    r"(?:hi|hello|hey)(?:\s+akari|\s+aethron)?[.! ]*|"
+    r"(?:wassup|wazzup|what'?s\s+up|what\s+is\s+up|sup|yo)(?:\s+akari|\s+aethron)?[?.! ]*|"
+    r"good\s+(?:morning|afternoon|evening)(?:\s+akari|\s+aethron)?[.! ]*|"
+    r"how(?:'s|\s+is)\s+it\s+going(?:\s+today)?[?.! ]*|"
     r"how are you(?: doing)?(?: today)?[?.! ]*"
 )
 
