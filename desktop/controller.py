@@ -618,9 +618,30 @@ class DesktopController:
         return bool(self._wake_enabled.is_set())
 
     def start_wake_standby(self) -> Optional[threading.Thread]:
-        """Start background hands-free 'Hey Akari' wake-word standby loop."""
+        """Start background hands-free 'Hey Akari' wake-word standby loop.
+
+        If the standalone background voice companion service is already running
+        on ``127.0.0.1:47831``, connect to it instead of spawning a duplicate
+        microphone listener.
+        """
         if self._shutdown.is_set() or not self._wake_available or not self._stt_available:
             return None
+        if not self.settings.mic_enabled:
+            self._emit_voice_state("muted", "Microphone disabled by user.")
+            return None
+        if self._wake_wait_fn is None:
+            try:
+                from core.voice.companion_client import CompanionClient
+                client = CompanionClient()
+                if client.is_running():
+                    st = client.get_status() or {}
+                    self._emit_voice_state(
+                        str(st.get("state", "standby")),
+                        f"Connected to background voice service (PID {st.get('pid', '?')}).",
+                    )
+                    return None
+            except Exception:
+                pass
         if self._wake_enabled.is_set():
             return self._wake_thread
         self._wake_enabled.set()
@@ -922,10 +943,61 @@ class DesktopController:
 
     # -- lifecycle -------------------------------------------------------
 
+    def set_keep_voice_service_running(self, enabled: bool) -> None:
+        self.settings.keep_voice_service_running = bool(enabled)
+        save_settings(self.settings, self.settings_path)
+        self._emit("settings", **self.settings.to_dict())
+
+    def set_mic_enabled(self, enabled: bool) -> None:
+        self.settings.mic_enabled = bool(enabled)
+        save_settings(self.settings, self.settings_path)
+        try:
+            from core.voice.companion_client import CompanionClient
+            client = CompanionClient()
+            if client.is_running():
+                client.set_mic_enabled(bool(enabled))
+        except Exception:
+            pass
+        if not enabled:
+            self.stop_wake_standby()
+            self._emit_voice_state("muted", "Microphone disabled (privacy mute).")
+        else:
+            self._emit_voice_state("standby", "Microphone enabled.")
+        self._emit("settings", **self.settings.to_dict())
+
+    def companion_status(self) -> Dict[str, Any]:
+        from core.voice.companion_client import CompanionClient
+        from core.voice.windows_startup import startup_status
+        st = CompanionClient().get_status()
+        return {
+            "service_running": st is not None,
+            "service": st,
+            "startup": startup_status(),
+        }
+
+    def start_companion_service(self) -> bool:
+        from core.voice.companion_client import CompanionClient
+        # Stop any in-process wake loop first so we never open duplicate mic streams.
+        self.stop_wake_standby()
+        return CompanionClient().spawn_service(wait_seconds=3.0)
+
+    def stop_companion_service(self) -> bool:
+        from core.voice.companion_client import CompanionClient
+        return CompanionClient().shutdown_service()
+
     def shutdown(self) -> None:
-        """Stop active voice operations and owned proactive scheduler cleanly."""
+        """Stop active UI-owned voice operations cleanly.
+
+        When ``keep_voice_service_running`` is True, the standalone background
+        voice companion service keeps running independently of the UI.
+        """
         self._shutdown.set()
         self.stop_wake_standby()
+        if not self.settings.keep_voice_service_running:
+            try:
+                self.stop_companion_service()
+            except Exception:
+                pass
         if self.proactive_scheduler is not None:
             try:
                 self.proactive_scheduler.stop()

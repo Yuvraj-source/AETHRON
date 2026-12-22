@@ -29,6 +29,8 @@ class DesktopSettings:
     voice_mode: str = "standard"
     accent_theme: str = "sakura_light"
     auto_refresh_missions: bool = True
+    keep_voice_service_running: bool = True
+    mic_enabled: bool = True
 
     def sanitize(self) -> "DesktopSettings":
         if self.provider not in VALID_PROVIDERS:
@@ -39,6 +41,8 @@ class DesktopSettings:
             self.accent_theme = "cyan"
         self.voice_output_enabled = bool(self.voice_output_enabled)
         self.auto_refresh_missions = bool(self.auto_refresh_missions)
+        self.keep_voice_service_running = bool(self.keep_voice_service_running)
+        self.mic_enabled = bool(self.mic_enabled)
         return self
 
     def to_dict(self) -> Dict[str, Any]:
@@ -61,6 +65,8 @@ def load_settings(path: Optional[Path] = None) -> DesktopSettings:
             voice_mode=str(raw.get("voice_mode", "standard")),
             accent_theme=str(raw.get("accent_theme", "sakura_light")),
             auto_refresh_missions=bool(raw.get("auto_refresh_missions", True)),
+            keep_voice_service_running=bool(raw.get("keep_voice_service_running", True)),
+            mic_enabled=bool(raw.get("mic_enabled", True)),
         )
         return settings.sanitize()
     except Exception:

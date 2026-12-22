@@ -383,7 +383,7 @@ class AethronDesktopApp:
 
     # -- shell: rail + header + views ------------------------------------
 
-    def _load_shoji_banner_photo(self):
+    def _load_shoji_banner_photo(self, master: Optional[tk.Misc] = None):
         """Load the Light or Dark Japanese shoji decorative banner PNG."""
         if not _PIL_AVAILABLE:
             return None
@@ -400,7 +400,7 @@ class AethronDesktopApp:
             return None
         try:
             img = Image.open(path).convert("RGB")
-            photo = ImageTk.PhotoImage(img)
+            photo = ImageTk.PhotoImage(img, master=master or self.root)
             self._shoji_banner_cache[key] = photo
             return photo
         except Exception:
@@ -422,9 +422,12 @@ class AethronDesktopApp:
         p = self.palette
         canvas.delete("all")
         canvas.configure(bg=p.bg_root)
-        photo = self._load_shoji_banner_photo()
+        photo = self._load_shoji_banner_photo(master=canvas)
         if photo is not None:
-            canvas.create_image(0, 0, anchor="nw", image=photo)
+            try:
+                canvas.create_image(0, 0, anchor="nw", image=photo)
+            except tk.TclError:
+                pass
         w = max(canvas.winfo_width(), 640)
         canvas.create_line(0, 40, w, 40, fill=p.accent_dim if is_light_theme(p) else p.accent_secondary, width=2)
         canvas.create_text(
@@ -1212,6 +1215,106 @@ class AethronDesktopApp:
             text="Advanced controls are kept here so the main Home screen stays calm and voice-first.",
             font=(FONT_FAMILY, 8), fg=p.text_muted, bg=p.bg_card, justify="left", anchor="w",
         ).pack(anchor="w", pady=(8, 0))
+
+        # Background Voice Companion card (transparent Windows startup + privacy mute)
+        vc = tk.Frame(col, bg=p.bg_card, padx=20, pady=16)
+        vc.pack(fill="x", pady=(12, 0))
+        tk.Label(
+            vc, text="BACKGROUND VOICE COMPANION",
+            font=(FONT_FAMILY, 8, "bold"), fg=p.text_muted, bg=p.bg_card,
+        ).pack(anchor="w", pady=(0, 6))
+        self.companion_status_lbl = tk.Label(
+            vc, text="Checking background voice service…",
+            font=(FONT_FAMILY, 9), fg=p.text_secondary, bg=p.bg_card, anchor="w",
+        )
+        self.companion_status_lbl.pack(fill="x", pady=(0, 8))
+
+        from core.voice.windows_startup import is_startup_enabled
+        self.startup_var = tk.BooleanVar(value=is_startup_enabled())
+        self.keep_service_var = tk.BooleanVar(
+            value=bool(getattr(self.controller.settings, "keep_voice_service_running", True))
+        )
+        self.mic_enabled_var = tk.BooleanVar(
+            value=bool(getattr(self.controller.settings, "mic_enabled", True))
+        )
+
+        tk.Checkbutton(
+            vc, text="Microphone enabled (100% local wake standby — no cloud audio)",
+            variable=self.mic_enabled_var,
+            command=lambda: self.controller.set_mic_enabled(self.mic_enabled_var.get()),
+            bg=p.bg_card, fg=p.text_primary, selectcolor=p.bg_elevated,
+            activebackground=p.bg_card, activeforeground=p.text_primary,
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w")
+        tk.Checkbutton(
+            vc, text="Keep voice companion running when UI closes",
+            variable=self.keep_service_var,
+            command=lambda: self.controller.set_keep_voice_service_running(self.keep_service_var.get()),
+            bg=p.bg_card, fg=p.text_primary, selectcolor=p.bg_elevated,
+            activebackground=p.bg_card, activeforeground=p.text_primary,
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w")
+        tk.Checkbutton(
+            vc, text="Launch Akari voice service automatically at Windows login",
+            variable=self.startup_var,
+            command=self._toggle_windows_startup,
+            bg=p.bg_card, fg=p.text_primary, selectcolor=p.bg_elevated,
+            activebackground=p.bg_card, activeforeground=p.text_primary,
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w", pady=(0, 8))
+
+        vbtn_row = tk.Frame(vc, bg=p.bg_card)
+        vbtn_row.pack(fill="x")
+        self._make_btn(
+            vbtn_row, "Start Service", self._start_companion_from_ui,
+            kind="accent", bold=True, padx=12, pady=6,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            vbtn_row, "Stop Service", self._stop_companion_from_ui,
+            kind="danger", padx=12, pady=6,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            vbtn_row, "Refresh Status", self._refresh_companion_status_ui,
+            padx=12, pady=6,
+        ).pack(side="left")
+        self._refresh_companion_status_ui()
+
+    def _toggle_windows_startup(self) -> None:
+        from core.voice.windows_startup import disable_startup, enable_startup
+        res = enable_startup() if self.startup_var.get() else disable_startup()
+        if not res.get("ok"):
+            self.startup_var.set(bool(res.get("enabled", False)))
+        self._refresh_companion_status_ui()
+
+    def _start_companion_from_ui(self) -> None:
+        self.controller.start_companion_service()
+        self._refresh_companion_status_ui()
+
+    def _stop_companion_from_ui(self) -> None:
+        self.controller.stop_companion_service()
+        self._refresh_companion_status_ui()
+
+    def _refresh_companion_status_ui(self) -> None:
+        if not hasattr(self, "companion_status_lbl"):
+            return
+        try:
+            st = self.controller.companion_status()
+            svc = st.get("service")
+            startup_on = bool((st.get("startup") or {}).get("enabled"))
+            if st.get("service_running") and isinstance(svc, dict):
+                txt = (
+                    f"● Running (PID {svc.get('pid')}) · State: {svc.get('state')} · "
+                    f"Mic: {'On' if svc.get('mic_enabled') else 'Muted'} · "
+                    f"Startup: {'Enabled' if startup_on else 'Off'}"
+                )
+            else:
+                txt = (
+                    f"○ Background service not running · "
+                    f"Startup: {'Enabled' if startup_on else 'Off'}"
+                )
+            self.companion_status_lbl.configure(text=txt)
+        except Exception as exc:
+            self.companion_status_lbl.configure(text=f"Status unavailable: {exc}")
 
     # -- message rendering -----------------------------------------------
 
