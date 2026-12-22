@@ -1,5 +1,6 @@
-﻿import json
+import json
 import queue
+import threading
 from pathlib import Path
 
 try:
@@ -21,27 +22,40 @@ WAKE_PHRASE = "hey wake up"
 MIN_CONFIDENCE = 0.65
 
 _model = None
+_stop_event = threading.Event()
 
 
-def wait_for_wake_word():
+def stop() -> None:
+    """Cooperatively cancel an active wake-word wait."""
+    _stop_event.set()
+
+
+def reset() -> None:
+    """Clear cancellation state before starting standby listening."""
+    _stop_event.clear()
+
+
+def wait_for_wake_word(*, return_trailing_audio: bool = False):
     global _model
+    reset()
 
     if not _VOSK_AVAILABLE or Model is None or KaldiRecognizer is None:
         print(
             "[Wake word skipped] vosk is not installed. "
             "Wake-word detection is unavailable."
         )
-        return
+        return b"" if return_trailing_audio else None
 
     if _model is None:
         print("AETHRON: Loading wake detection model...")
         _model = Model(str(MODEL_PATH))
 
-    # Restrict recognition vocabulary to the wake phrase.
+    # Restrict recognition vocabulary to the wake phrase ONLY.
+    # Unrestricted general speech is handled by faster-whisper in speech_to_text.py.
     recognizer = KaldiRecognizer(
         _model,
         SAMPLE_RATE,
-        json.dumps([WAKE_PHRASE])
+        json.dumps([WAKE_PHRASE]),
     )
     recognizer.SetWords(True)
 
@@ -66,8 +80,11 @@ def wait_for_wake_word():
         channels=1,
         callback=audio_callback,
     ):
-        while True:
-            audio = audio_queue.get()
+        while not _stop_event.is_set():
+            try:
+                audio = audio_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
 
             if not recognizer.AcceptWaveform(audio):
                 continue
@@ -88,7 +105,18 @@ def wait_for_wake_word():
                 continue
 
             print("\n>>> AETHRON ACTIVATED <<<")
+            if return_trailing_audio:
+                # Drain any audio buffered immediately after the wake phrase.
+                trailing = []
+                while True:
+                    try:
+                        trailing.append(audio_queue.get_nowait())
+                    except queue.Empty:
+                        break
+                return b"".join(trailing)
             return
+
+    return b"" if return_trailing_audio else None
 
 
 if __name__ == "__main__":

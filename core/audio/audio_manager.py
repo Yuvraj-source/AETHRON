@@ -1,4 +1,7 @@
-﻿from contextlib import contextmanager
+from contextlib import contextmanager
+import threading
+
+_MIC_LOCK = threading.Lock()
 
 try:
     import sounddevice as sd
@@ -89,34 +92,34 @@ def open_input_stream(**kwargs):
 
     failures = []
 
-    for _, index, name, api in _get_candidates():
-        stream = sd.RawInputStream(device=index, **settings)
-
-        try:
-            stream.start()
-        except Exception as error:
-            failures.append(f"{name} [{api}]: {error}")
+    with _MIC_LOCK:
+        for _, index, name, api in _get_candidates():
             try:
-                stream.close()
-            except Exception:
-                pass
-            continue
+                stream = sd.RawInputStream(device=index, **settings)
+                stream.start()
+            except Exception as error:
+                failures.append(f"{name} [{api}]: {error}")
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                continue
 
-        print(f"AETHRON microphone: {name} [{api}]")
+            print(f"AETHRON microphone: {name} [{api}]")
 
-        try:
-            yield stream
-        finally:
             try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
+                yield stream
+            finally:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
-        return
+            return
 
     details = "\n".join(failures)
     raise RuntimeError(
