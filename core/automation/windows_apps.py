@@ -145,9 +145,24 @@ def resolve_website_alias(text: str) -> Optional[str]:
     return None
 
 
+# Trailing descriptive noun suffixes that are NOT part of an executable name.
+_DESCRIPTIVE_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:app|application|program|browser|web\s+browser|editor|viewer|client|tool|utility|software|window))+$",
+    re.IGNORECASE,
+)
+
+
+def normalize_app_name(name: str) -> str:
+    """Strip punctuation and trailing descriptive noun suffixes generically."""
+    cleaned = (name or "").strip().strip(".,;:\"'")
+    cleaned = re.sub(r"^(?:the|my|a|an)\s+", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = _DESCRIPTIVE_SUFFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
 def resolve_windows_application(name: str, *, project_root: Optional[Path] = None) -> AppResolution:
     """Resolve an application name to a validated executable path safely."""
-    raw = (name or "").strip().strip(".,;:\"'")
+    raw = normalize_app_name(name)
     low = raw.lower()
     if not low:
         return AppResolution(app_name=raw, kind="unknown", found=False, reason="Empty application name.")
@@ -282,13 +297,16 @@ def open_url_in_default_browser(
     url: str,
     *,
     approved: bool = False,
+    browser: Optional[str] = None,
     opener: Optional[Callable[[str], bool]] = None,
+    launcher: Optional[Callable[[List[str]], Any]] = None,
 ) -> WindowsActionResult:
-    """Open an http/https URL in the default browser (never claims page loaded)."""
+    """Open an http/https URL in an explicit browser or the OS default (never claims page loaded)."""
     if not approved:
+        target_label = f"{url} in {browser}" if browser else url
         return WindowsActionResult(
-            action_kind="open_browser", target=url, status="approval_required",
-            error=f"Explicit user approval required to open '{url}'.",
+            action_kind="open_browser", target=target_label, status="approval_required",
+            error=f"Explicit user approval required to open '{target_label}'.",
         )
     parsed = urlparse(url or "")
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -296,6 +314,34 @@ def open_url_in_default_browser(
             action_kind="open_browser", target=url, status="invalid_parameters",
             error=f"Rejected invalid or unsafe URL: {url}",
         )
+    # Honor explicit browser choice strictly — never silently substitute another browser!
+    if browser:
+        norm_b = normalize_app_name(browser)
+        if norm_b and norm_b.lower() not in ("default", "web", "my"):
+            b_res = resolve_windows_application(norm_b)
+            if not b_res.found or b_res.kind == "blocked":
+                return WindowsActionResult(
+                    action_kind="open_browser", target=url, status="app_not_found",
+                    error=f"Requested browser '{browser}' could not be resolved: {b_res.reason}",
+                )
+            cmd = [b_res.executable, url]
+            try:
+                if launcher is not None:
+                    launcher(cmd)
+                else:
+                    subprocess.Popen(cmd, shell=False, close_fds=True)
+            except Exception as exc:
+                return WindowsActionResult(
+                    action_kind="open_browser", target=url, status="failed",
+                    executable=b_res.executable,
+                    error=f"Failed to launch '{b_res.app_name}' for {url}: {exc}",
+                )
+            return WindowsActionResult(
+                action_kind="open_browser", target=url, status="launched_unverified",
+                process_started=True, window_detected=False, verified=False,
+                executable=b_res.executable,
+                output=f"Launched '{b_res.app_name}' ({b_res.executable}) with URL {url}. Webpage load is NOT independently verified.",
+            )
     try:
         ok = bool((opener or webbrowser.open)(url))
     except Exception as exc:
@@ -316,7 +362,7 @@ def open_url_in_default_browser(
 
 
 def parse_open_intent_steps(task_description: str) -> List[Dict[str, str]]:
-    """Parse single or multi-step 'open X [and then open Y]' requests generically."""
+    """Parse single or multi-step 'open X [in Y] [and then open Z]' requests generically."""
     text = (task_description or "").strip()
     if not text:
         return []
@@ -327,16 +373,31 @@ def parse_open_intent_steps(task_description: str) -> List[Dict[str, str]]:
         if not m:
             continue
         target_phrase = m.group(1).strip().strip(".,;:")
-        # Check website URL or alias first.
+        # Explicit URLs and 'in <browser>' site phrases are always browser navigation.
+        explicit_url = _URL_RE.search(target_phrase)
+        m_in = re.search(r"\bin\s+(?:my\s+|the\s+)?([A-Za-z0-9_\- ]+)$", target_phrase, re.IGNORECASE)
+        app_clean = normalize_app_name(target_phrase)
+
+        if not explicit_url and not m_in and app_clean:
+            app_res = resolve_windows_application(app_clean)
+            if app_res.found or app_res.kind == "blocked":
+                steps.append({"action_kind": "launch_app", "target": app_clean})
+                continue
+
+        # Check website URL or alias next, preserving any explicit 'in <browser>' target.
         url = resolve_website_alias(target_phrase)
         if url:
-            steps.append({"action_kind": "open_browser", "target": url})
+            step_dict: Dict[str, str] = {"action_kind": "open_browser", "target": url}
+            if m_in:
+                b_raw = normalize_app_name(m_in.group(1))
+                if b_raw and b_raw.lower() not in ("default", "web", "browser"):
+                    step_dict["browser"] = b_raw
+            steps.append(step_dict)
             continue
-        # Strip trailing "in my browser" phrases.
-        if "default browser" in target_phrase.lower() or target_phrase.lower() == "browser":
+        # Generic default browser request.
+        if re.fullmatch(r"(?:my\s+|the\s+)?(?:default\s+)?(?:web\s+)?browser", target_phrase, re.IGNORECASE):
             steps.append({"action_kind": "open_browser", "target": "https://www.google.com"})
             continue
-        app_clean = re.sub(r"\s+(?:app|application|program)$", "", target_phrase, flags=re.IGNORECASE).strip()
         if app_clean:
             steps.append({"action_kind": "launch_app", "target": app_clean})
     return steps

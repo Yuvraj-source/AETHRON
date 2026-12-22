@@ -304,7 +304,7 @@ def execute_parsed_local_action(
         all_verified = True
         for st in (action.open_steps or []):
             if st["action_kind"] == "open_browser":
-                res = open_url_in_default_browser(st["target"], approved=True, opener=browser_opener)
+                res = open_url_in_default_browser(st["target"], approved=True, browser=st.get("browser"), opener=browser_opener)
             else:
                 res = launch_windows_app(st["target"], approved=True)
             step_results.append(res.to_dict())
