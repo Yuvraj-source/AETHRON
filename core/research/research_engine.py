@@ -10,7 +10,10 @@ instructions to AETHRON. Research is read-only.
 from __future__ import annotations
 
 import json
+import logging
 import re
+
+_logger = logging.getLogger(__name__)
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.research.evidence import (
@@ -141,8 +144,8 @@ class ResearchEngine:
                             f"Source '{source.title}' is {age_days} days old; "
                             "information may be stale."
                         )
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as exc:
+                    _logger.debug("Unparseable source date for '%s': %s", source.title, exc)
 
         # Step 4: Extract evidence.
         query_terms = set(re.findall(r"[a-z0-9]+", question.lower()))
@@ -192,11 +195,11 @@ class ResearchEngine:
                     )
                     if planned:
                         return planned
-            except ProviderCapabilityError:
-                pass
-            except Exception:
+            except ProviderCapabilityError as exc:
+                _logger.debug("Provider lacks query-planning capability: %s", exc)
+            except Exception as exc:
                 # Provider failure falls back to rule-based planning.
-                pass
+                _logger.debug("Research query planning fell back to rules: %s", exc)
 
         # Rule-based fallback: use the question as-is plus a variant.
         queries = [question]
@@ -233,7 +236,8 @@ class ResearchEngine:
         ]
         try:
             response = self.ai_provider.chat(messages)
-        except Exception:
+        except Exception as exc:
+            _logger.debug("Provider query-plan chat failed; falling back to rules: %s", exc)
             return None
 
         content = (response.content or "").strip()
@@ -243,8 +247,8 @@ class ResearchEngine:
             queries = parsed.get("queries", [])
             if isinstance(queries, list) and queries:
                 return [str(q).strip() for q in queries if str(q).strip()]
-        except (json.JSONDecodeError, ValueError):
-            pass
+        except (json.JSONDecodeError, ValueError) as exc:
+            _logger.debug("Malformed query-plan JSON from provider: %s", exc)
         return None
 
     # -- internal: search --------------------------------------------------
@@ -342,11 +346,11 @@ class ResearchEngine:
                 return self._synthesize_with_provider(
                     question, sources, evidence, conflicts
                 )
-            except (ProviderCapabilityError, ProviderError):
-                pass
-            except Exception:
+            except (ProviderCapabilityError, ProviderError) as exc:
+                _logger.debug("Provider synthesis unavailable; falling back to rules: %s", exc)
+            except Exception as exc:
                 # Provider failure — fall back to rule-based synthesis.
-                pass
+                _logger.debug("Research synthesis fell back to rules: %s", exc)
 
         return self._synthesize_rule_based(
             question, sources, evidence, conflicts

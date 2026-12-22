@@ -8,8 +8,11 @@ all execution; AI providers only interpret intent and suggest plans.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional
+
+_logger = logging.getLogger(__name__)
 
 from core.intelligence.safety import DEFAULT_SAFETY_POLICY, SafetyPolicy, _params_hash
 from core.intelligence.skills.base import (
@@ -460,8 +463,8 @@ class MissionExecutor:
             try:
                 self.engine.block_step(dep_step["id"], reason=dep_reason)
                 blocked_positions.append(dep_step["position"])
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _logger.debug("Skipped blocking step %s: %s", dep_step["id"], exc)
         return blocked_positions
 
     def _finalize_when_no_ready_steps(self, mission_id: str,
@@ -503,8 +506,8 @@ class MissionExecutor:
                         st["id"],
                         reason="Blocked: unmet step dependencies.",
                     )
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    _logger.debug("Skipped blocking dependent/unmet step: %s", exc)
             refreshed = self.engine.get(mission_id) or refreshed
             blocked = [s for s in refreshed.get("steps", []) if s["status"] == "blocked"]
 
@@ -1267,8 +1270,8 @@ class MissionExecutor:
                             "UPDATE mission_steps SET result = ? WHERE id = ?",
                             (str(result.output), step_id),
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _logger.warning("Failed to persist step result for step_id=%s: %s", step_id, exc)
             self._block_downstream_steps(
                 mission_id, prepared,
                 f"Prerequisite step {position} failed verification.",
