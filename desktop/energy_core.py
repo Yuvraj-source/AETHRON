@@ -65,6 +65,7 @@ class EnergyCoreCanvas(tk.Canvas):
         self._emblem_pil: Optional[object] = None
         self._emblem_photo: Optional[object] = None
         self._emblem_size: int = 0
+        self._backdrop_photo: Optional[object] = None
         self._particles: List[Tuple[float, float, float]] = [
             # (radius_ratio, angle_offset_deg, speed_mult)
             (0.41, 15.0, 1.0),
@@ -112,22 +113,25 @@ class EnergyCoreCanvas(tk.Canvas):
         self._angle = (self._angle + angle_speed) % 360.0
         self._draw()
 
+    def set_backdrop_photo(self, photo: Optional[object]) -> None:
+        """Optionally render a matching sanctuary backdrop patch behind the core."""
+        self._backdrop_photo = photo
+        self._draw()
+
     def _draw_glow_layers(self, c: float, r_max: float, pulse: float) -> None:
         p = self._palette
-        g1 = r_max * (0.94 + pulse * 0.04)
-        g2 = r_max * (0.76 + pulse * 0.03)
-        g3 = r_max * (0.56 + pulse * 0.025)
-        self.create_oval(c - g1, c - g1, c + g1, c + g1, fill=p.glow_outer, outline="")
-        self.create_oval(c - g2, c - g2, c + g2, c + g2, fill=p.glow_mid, outline="")
-        self.create_oval(c - g3, c - g3, c + g3, c + g3, fill=p.accent_glow, outline="")
-        # Subtle Japanese samurai/sakura atmospheric accents (non-compact hero core only).
+        if self._backdrop_photo is not None:
+            # Draw exact background patch so sakura branches/moon blend with zero dark box corners.
+            self.create_image(0, 0, anchor="nw", image=self._backdrop_photo)
+        else:
+            g1 = r_max * (0.94 + pulse * 0.04)
+            g2 = r_max * (0.76 + pulse * 0.03)
+            g3 = r_max * (0.56 + pulse * 0.025)
+            self.create_oval(c - g1, c - g1, c + g1, c + g1, fill=p.glow_outer, outline="")
+            self.create_oval(c - g2, c - g2, c + g2, c + g2, fill=p.glow_mid, outline="")
+            self.create_oval(c - g3, c - g3, c + g3, c + g3, fill=p.accent_glow, outline="")
+        # Subtle drifting sakura blossom petals (non-compact hero core only).
         if p.name == "sakura" and self._size >= 110:
-            # Distant warm lantern glows flanking the core
-            lx_off = r_max * 0.86
-            ly = c + r_max * 0.14
-            for lx in (c - lx_off, c + lx_off):
-                self.create_oval(lx - 8, ly - 8, lx + 8, ly + 8, fill="#3D2618", outline="")
-                self.create_oval(lx - 4, ly - 4, lx + 4, ly + 4, fill="#F5B041", outline="")
             # Gentle drifting sakura blossom petals
             for idx in range(6):
                 drift_x = (self._angle * (0.35 + idx * 0.05) + idx * 31) % self._size

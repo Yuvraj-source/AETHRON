@@ -7,6 +7,7 @@ orchestration, safety gating, and voice execution stay inside
 
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from tkinter import simpledialog, ttk
 from typing import Any, Dict, List, Optional
@@ -107,21 +108,146 @@ class AethronDesktopApp:
     def _on_welcome_resize(self, _event=None) -> None:
         self._update_sanctuary_backdrop(force=False)
 
+    def _norm_to_canvas(self, nx: float, ny: float, geom: tuple[float, float, float, float]) -> tuple[float, float]:
+        """Map normalized sanctuary image coordinates (0..1) into canvas pixels."""
+        nw, nh, left, top = geom
+        return (nx * nw - left, ny * nh - top)
+
+    def _draw_yuvraj_watermark(self, geom: tuple[float, float, float, float], h: int) -> None:
+        """Render vertical English 'YUVRAJ' cleanly inside the left shoji window pane."""
+        self._sanctuary_canvas.delete("yuvraj_label")
+        if self.palette.name != "sakura":
+            return
+        font_sz = max(12, min(28, int(round(h * 0.032))))
+        letters = "YUVRAJ"
+        y_start, y_end = 0.21, 0.62
+        step = (y_end - y_start) / max(1, len(letters) - 1)
+        for idx, ch in enumerate(letters):
+            lx, ly = self._norm_to_canvas(0.066, y_start + idx * step, geom)
+            self._sanctuary_canvas.create_text(
+                lx + 1, ly + 2, text=ch,
+                font=("Georgia", font_sz, "bold"),
+                fill="#120E14", tags="yuvraj_label",
+            )
+            self._sanctuary_canvas.create_text(
+                lx, ly, text=ch,
+                font=("Georgia", font_sz, "bold"),
+                fill="#EADEC6", tags="yuvraj_label",
+            )
+
+    def _draw_lantern_flame(self) -> None:
+        """Lightweight flickering flame animation inside the bottom-left stone lantern."""
+        c = self._sanctuary_canvas
+        c.delete("lantern_flame")
+        if self.palette.name != "sakura" or self._sanctuary_geom is None:
+            return
+        fx, fy = self._norm_to_canvas(0.1543, 0.8612, self._sanctuary_geom)
+        nw, nh, _, _ = self._sanctuary_geom
+        s = max(0.65, min(1.5, nh / 660.0))
+        t = self._flame_phase
+        # Irregular gentle flicker via summed harmonics (no harsh strobe).
+        flicker = 0.5 + 0.28 * math.sin(t * 2.3) + 0.14 * math.sin(t * 5.7 + 0.9) + 0.08 * math.cos(t * 9.1)
+        sway = (math.sin(t * 3.1 + 0.4) * 1.4 + math.cos(t * 6.4) * 0.6) * s
+        lift = (flicker * 3.4) * s
+
+        # Subtle outer warm amber glow
+        gr = (14.5 + flicker * 4.5) * s
+        c.create_oval(
+            fx - gr, fy - gr * 0.85, fx + gr, fy + gr * 0.85,
+            fill="#6B3410", outline="", stipple="gray25", tags="lantern_flame",
+        )
+        # Outer orange flame teardrop
+        oh = (13.0 + lift) * s
+        ow = (5.4 + flicker * 1.1) * s
+        c.create_polygon(
+            fx, fy - oh,
+            fx + ow * 0.9 + sway * 0.4, fy - oh * 0.35,
+            fx + ow, fy + 3.5 * s,
+            fx, fy + 6.5 * s,
+            fx - ow, fy + 3.5 * s,
+            fx - ow * 0.9 + sway * 0.4, fy - oh * 0.35,
+            smooth=True, fill="#E07A1F", outline="", tags="lantern_flame",
+        )
+        # Inner golden flame
+        ih = (9.0 + lift * 0.75) * s
+        iw = (3.4 + flicker * 0.7) * s
+        c.create_polygon(
+            fx + sway * 0.5, fy - ih,
+            fx + iw + sway * 0.25, fy - ih * 0.25,
+            fx + iw * 0.85, fy + 3.0 * s,
+            fx, fy + 4.8 * s,
+            fx - iw * 0.85, fy + 3.0 * s,
+            fx - iw + sway * 0.25, fy - ih * 0.25,
+            smooth=True, fill="#FBBF24", outline="", tags="lantern_flame",
+        )
+        # Brightest incandescent core
+        cr = (2.1 + flicker * 0.6) * s
+        c.create_oval(
+            fx - cr * 0.85 + sway * 0.2, fy - cr * 0.6,
+            fx + cr * 0.85 + sway * 0.2, fy + cr * 1.2,
+            fill="#FEF3C7", outline="", tags="lantern_flame",
+        )
+
+    def _draw_welcome_overlay_text(self, cx: float, core_cy: float) -> None:
+        """Draw crisp seamless 'AKIRA' heading and subtitle over the sanctuary canvas."""
+        c = self._sanctuary_canvas
+        c.delete("welcome_text")
+        if self.palette.name != "sakura":
+            return
+        title_y = core_cy + 114
+        sub_y = core_cy + 148
+        title_txt = "AKIRA"
+        sub_txt = 'Say "Hey Akari" or type below.'
+        c.create_text(
+            cx + 1, title_y + 2, text=title_txt,
+            font=(FONT_FAMILY, 27, "bold"),
+            fill="#0D0A14", tags="welcome_text",
+        )
+        c.create_text(
+            cx, title_y, text=title_txt,
+            font=(FONT_FAMILY, 27, "bold"),
+            fill=self.palette.text_primary, tags="welcome_text",
+        )
+        c.create_text(
+            cx + 1, sub_y + 1, text=sub_txt,
+            font=(FONT_FAMILY, 11),
+            fill="#0D0A14", tags="welcome_text",
+        )
+        c.create_text(
+            cx, sub_y, text=sub_txt,
+            font=(FONT_FAMILY, 11),
+            fill=self.palette.text_secondary, tags="welcome_text",
+        )
+
     def _update_sanctuary_backdrop(self, *, force: bool = False) -> None:
         """Render and smoothly resize the Japanese samurai sanctuary backdrop in Sakura mode."""
-        if self._destroyed or not hasattr(self, "_sanctuary_bg_label"):
+        if self._destroyed or not hasattr(self, "_sanctuary_canvas"):
             return
-        if self.palette.name != "sakura" or not _PIL_AVAILABLE or not _AKARI_SANCTUARY_BG_PATH.is_file():
-            self._sanctuary_bg_label.configure(image="", bg=self.palette.bg_root)
-            self._sanctuary_photo = None
-            return
+        c = self._sanctuary_canvas
+        p = self.palette
         w = max(self.welcome_frame.winfo_width(), 640)
         h = max(self.welcome_frame.winfo_height(), 400)
+        cx = w / 2.0
+        core_sz = 176
+        core_cy = max(112.0, h * 0.30)
+
+        if p.name != "sakura" or not _PIL_AVAILABLE or not _AKARI_SANCTUARY_BG_PATH.is_file():
+            c.delete("all")
+            c.configure(bg=p.bg_root)
+            self._sanctuary_photo = None
+            self._sanctuary_core_photo = None
+            self._sanctuary_geom = None
+            self.welcome_core.set_backdrop_photo(None)
+            self._welcome_inner.place(x=int(round(cx)), y=int(round(core_cy + 84)), anchor="center")
+            self.welcome_core.place(x=int(round(cx)), y=int(round(core_cy)), anchor="center")
+            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 226)), anchor="center")
+            return
+
         prev_w, prev_h = self._sanctuary_size
-        if not force and self._sanctuary_photo is not None and abs(w - prev_w) < 16 and abs(h - prev_h) < 16:
+        if not force and self._sanctuary_photo is not None and abs(w - prev_w) < 12 and abs(h - prev_h) < 12:
             return
         try:
-            from PIL import Image, ImageTk
+            from PIL import Image, ImageFilter, ImageTk
 
             if self._sanctuary_pil is None:
                 self._sanctuary_pil = Image.open(_AKARI_SANCTUARY_BG_PATH).convert("RGB")
@@ -132,13 +258,46 @@ class AethronDesktopApp:
             resized = self._sanctuary_pil.resize((nw, nh), Image.Resampling.LANCZOS)
             left = max(0, (nw - w) // 2)
             top = max(0, (nh - h) // 2)
-            cropped = resized.crop((left, top, left + w, top + h))
-            self._sanctuary_photo = ImageTk.PhotoImage(cropped)
+            cropped = resized.crop((left, top, left + w, top + h)).convert("RGBA")
+
+            # Subtle feathered dark vignette ONLY behind center text/buttons (never blocking moon/sakura corners).
+            overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            from PIL import ImageDraw
+            drw = ImageDraw.Draw(overlay)
+            rx = min(215, int(w * 0.19))
+            drw.ellipse(
+                (int(cx - rx), int(core_cy + 78), int(cx + rx), int(core_cy + 292)),
+                fill=(13, 10, 22, 128),
+            )
+            overlay = overlay.filter(ImageFilter.GaussianBlur(radius=34))
+            composited = Image.alpha_composite(cropped, overlay).convert("RGB")
+
+            self._sanctuary_photo = ImageTk.PhotoImage(composited)
             self._sanctuary_size = (w, h)
-            self._sanctuary_bg_label.configure(image=self._sanctuary_photo)
-            self._sanctuary_bg_label.lower()
+            self._sanctuary_geom = (float(nw), float(nh), float(left), float(top))
+
+            # Crop exact matching patch behind EnergyCoreCanvas so zero dark square corners appear.
+            x0 = max(0, int(round(cx - core_sz / 2)))
+            y0 = max(0, int(round(core_cy - core_sz / 2)))
+            patch = composited.crop((x0, y0, x0 + core_sz, y0 + core_sz))
+            self._sanctuary_core_photo = ImageTk.PhotoImage(patch)
+            self.welcome_core.set_backdrop_photo(self._sanctuary_core_photo)
+
+            c.delete("all")
+            c.configure(bg=p.bg_root)
+            c.create_image(0, 0, anchor="nw", image=self._sanctuary_photo, tags="bg_img")
+            self._draw_yuvraj_watermark(self._sanctuary_geom, h)
+            self._draw_welcome_overlay_text(cx, core_cy)
+            self._draw_lantern_flame()
+
+            # Hide opaque boxed frame; float core + quick-action chips cleanly over the scene.
+            self._welcome_inner.place_forget()
+            self.welcome_core.place(x=int(round(cx)), y=int(round(core_cy)), anchor="center")
+            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 226)), anchor="center")
         except Exception:
-            self._sanctuary_bg_label.configure(image="", bg=self.palette.bg_root)
+            c.delete("all")
+            c.configure(bg=p.bg_root)
+            self.welcome_core.set_backdrop_photo(None)
 
     def _configure_window(self) -> None:
         self.root.title(f"AETHRON · {COMPANION_NAME} — Personal AI Companion")
@@ -441,36 +600,33 @@ class AethronDesktopApp:
         self.welcome_frame = tk.Frame(view, bg=p.bg_root)
         self.welcome_frame.pack(fill="both", expand=True)
 
-        # Subtle dark framing around centered Home stack so controls stay readable over sanctuary art.
-        welcome_inner = tk.Frame(
-            self.welcome_frame, bg=p.bg_root, padx=22, pady=18,
-            highlightbackground=p.border if p.name == "sakura" else p.bg_root,
-            highlightthickness=1 if p.name == "sakura" else 0,
-        )
-        self._welcome_inner = welcome_inner
-        welcome_inner.place(relx=0.5, rely=0.47, anchor="center")
-
         self._sanctuary_pil = None
         self._sanctuary_photo = None
+        self._sanctuary_core_photo = None
         self._sanctuary_size = (0, 0)
-        self._sanctuary_bg_label = tk.Label(self.welcome_frame, bd=0, bg=p.bg_root)
-        self._sanctuary_bg_label.place(x=0, y=0, relwidth=1, relheight=1)
-        self._sanctuary_bg_label.lower()
-        self.welcome_frame.bind("<Configure>", self._on_welcome_resize)
-        self._update_sanctuary_backdrop(force=True)
+        self._sanctuary_geom = None
+        self._flame_phase = 0.0
+        self._sanctuary_canvas = tk.Canvas(
+            self.welcome_frame, bd=0, highlightthickness=0, bg=p.bg_root,
+        )
+        self._sanctuary_canvas.place(x=0, y=0, relwidth=1, relheight=1)
 
-        self.welcome_core = EnergyCoreCanvas(welcome_inner, p, size=176, bg=p.bg_root)
-        self.welcome_core.pack(pady=(0, 18))
+        # Fallback clean container used in Default (non-Sakura) theme.
+        welcome_inner = tk.Frame(self.welcome_frame, bg=p.bg_root, padx=22, pady=18)
+        self._welcome_inner = welcome_inner
+
+        # Direct child of welcome_frame so Sakura mode can float it with zero opaque dark corners.
+        self.welcome_core = EnergyCoreCanvas(self.welcome_frame, p, size=176, bg=p.bg_root)
 
         ident = self.controller.identity_summary()
         self.welcome_title = tk.Label(
             welcome_inner,
-            text=f"{ident['name']} · {COMPANION_NAME}" if p.name == "sakura" else ident["name"],
+            text="AKIRA" if p.name == "sakura" else ident["name"],
             font=(FONT_FAMILY, 24, "bold"),
             fg=p.text_primary,
             bg=p.bg_root,
         )
-        self.welcome_title.pack()
+        self.welcome_title.pack(pady=(194, 0))
         self.welcome_sub = tk.Label(
             welcome_inner,
             text='Say "Hey Akari" or type below.' if p.name == "sakura" else "Personal intelligence online. How can I help?",
@@ -480,8 +636,8 @@ class AethronDesktopApp:
         )
         self.welcome_sub.pack(pady=(4, 24))
 
-        chips = tk.Frame(welcome_inner, bg=p.bg_root)
-        chips.pack()
+        chips = tk.Frame(self.welcome_frame, bg=p.bg_root, bd=0, highlightthickness=0)
+        self._welcome_chips = chips
         for prompt in WELCOME_PROMPTS:
             chip = self._make_btn(
                 chips,
@@ -492,7 +648,10 @@ class AethronDesktopApp:
                 pady=8,
                 font_size=9,
             )
-            chip.pack(pady=4, fill="x")
+            chip.pack(pady=3, fill="x")
+
+        self.welcome_frame.bind("<Configure>", self._on_welcome_resize)
+        self._update_sanctuary_backdrop(force=True)
 
         # Conversation Feed (hidden until first message)
         self.feed_frame = tk.Frame(view, bg=p.bg_root)
@@ -1133,23 +1292,21 @@ class AethronDesktopApp:
         self.voice_core.set_palette(p, bg=p.bg_root)
         self.soundwave.set_palette(p, bg=p.bg_root)
         self._configure_chat_tags()
-        self._update_sanctuary_backdrop(force=True)
         ident = self.controller.identity_summary()
         self.welcome_core.configure(bg=p.bg_root)
         if hasattr(self, "_welcome_inner"):
-            self._welcome_inner.configure(
-                bg=p.bg_root,
-                highlightbackground=p.border if p.name == "sakura" else p.bg_root,
-                highlightthickness=1 if p.name == "sakura" else 0,
-            )
+            self._welcome_inner.configure(bg=p.bg_root)
+        if hasattr(self, "_welcome_chips"):
+            self._welcome_chips.configure(bg=p.bg_root)
         self.welcome_title.configure(
-            text=f"{ident['name']} · {COMPANION_NAME}" if p.name == "sakura" else ident["name"],
+            text="AKIRA" if p.name == "sakura" else ident["name"],
             fg=p.text_primary, bg=p.bg_root,
         )
         self.welcome_sub.configure(
             text='Say "Hey Akari" or type below.' if p.name == "sakura" else "Personal intelligence online. How can I help?",
             fg=p.text_secondary, bg=p.bg_root,
         )
+        self._update_sanctuary_backdrop(force=True)
         self._select_view(self._active_view)
         self.composer_bar.configure(highlightbackground=p.border)
         self.input_box.configure(insertbackground=p.accent)
@@ -1452,6 +1609,9 @@ class AethronDesktopApp:
         self.orb.tick()
         if self._active_view == "chat" and not self._has_messages:
             self.welcome_core.tick()
+            if self.palette.name == "sakura" and hasattr(self, "_sanctuary_canvas"):
+                self._flame_phase = (self._flame_phase + 0.14) % (2.0 * math.pi * 100.0)
+                self._draw_lantern_flame()
         elif self._active_view == "voice":
             self.voice_core.tick()
             self.soundwave.tick()

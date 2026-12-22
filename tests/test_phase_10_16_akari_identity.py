@@ -87,6 +87,69 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_05_sakura_home_akira_yuvraj_and_lantern_flame(self) -> None:
+        import tkinter as tk
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from desktop.app import AethronDesktopApp
+        from desktop.settings import DesktopSettings
+
+        root = tk.Tk()
+        root.withdraw()
+        ctrl = MagicMock()
+        ctrl.settings = DesktopSettings(accent_theme="sakura")
+        ctrl.orchestrator = SimpleNamespace(_mission_engine=None, _mission_executor=None)
+        ctrl.goal_store = None
+        ctrl.proactive_scheduler = None
+        ctrl.goal_store_status = "unconfigured"
+        ctrl.goal_store_error = ""
+        ctrl.poll_event.return_value = None
+        ctrl.state = "ready"
+        app = AethronDesktopApp(controller=ctrl, root=root)
+        try:
+            app._update_sanctuary_backdrop(force=True)
+            # Central heading is simply AKIRA
+            self.assertEqual(app.welcome_title.cget("text"), "AKIRA")
+            text_items = [
+                app._sanctuary_canvas.itemcget(i, "text")
+                for i in app._sanctuary_canvas.find_withtag("welcome_text")
+            ]
+            self.assertIn("AKIRA", text_items)
+
+            # Vertical YUVRAJ letters (English only) appear in the left shoji strip
+            yuvraj_items = [
+                app._sanctuary_canvas.itemcget(i, "text")
+                for i in app._sanctuary_canvas.find_withtag("yuvraj_label")
+            ]
+            self.assertGreaterEqual(len(yuvraj_items), 6)
+            for ch in "YUVRAJ":
+                self.assertIn(ch, yuvraj_items)
+
+            # Bottom-left stone lantern flame renders and animates
+            flame_items = app._sanctuary_canvas.find_withtag("lantern_flame")
+            self.assertGreaterEqual(len(flame_items), 4)
+            coords_before = app._sanctuary_canvas.coords(flame_items[1])
+            app._flame_phase += 1.7
+            app._draw_lantern_flame()
+            flame_items_after = app._sanctuary_canvas.find_withtag("lantern_flame")
+            coords_after = app._sanctuary_canvas.coords(flame_items_after[1])
+            self.assertNotEqual(coords_before, coords_after)
+
+            # Default theme clears Sakura-only overlays cleanly
+            app._apply_theme("cyan")
+            self.assertEqual(len(app._sanctuary_canvas.find_withtag("yuvraj_label")), 0)
+            self.assertEqual(len(app._sanctuary_canvas.find_withtag("lantern_flame")), 0)
+            self.assertEqual(len(app._sanctuary_canvas.find_withtag("welcome_text")), 0)
+
+            # Switching back to Sakura restores everything
+            app._apply_theme("sakura")
+            self.assertEqual(app.welcome_title.cget("text"), "AKIRA")
+            self.assertGreaterEqual(len(app._sanctuary_canvas.find_withtag("yuvraj_label")), 6)
+            self.assertGreaterEqual(len(app._sanctuary_canvas.find_withtag("lantern_flame")), 4)
+        finally:
+            app._destroyed = True
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
