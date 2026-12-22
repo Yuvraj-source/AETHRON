@@ -38,11 +38,13 @@ class OllamaProvider(AIProvider):
         model: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout: int = 180,
+        keep_alive: Optional[str] = None,
         **options: Any,
     ) -> None:
         super().__init__(model=model or MODEL)
         self._base_url = base_url or OLLAMA_URL
         self._timeout = timeout
+        self._keep_alive = keep_alive
         self._options = dict(options)
 
     @property
@@ -95,7 +97,12 @@ class OllamaProvider(AIProvider):
         ]
 
         try:
-            content = _ollama_chat(chat_messages, timeout=self._timeout)
+            content = _ollama_chat(
+                chat_messages,
+                timeout=self._timeout,
+                model=self.model,
+                keep_alive=self._keep_alive,
+            )
         except urllib.error.URLError as error:
             raise ProviderUnavailableError(
                 f"Ollama server unreachable at {self._base_url}: {error}"
@@ -135,6 +142,19 @@ class OllamaProvider(AIProvider):
             pass
         return []
 
+
+    def warm_up(self, keep_alive: Optional[str] = None) -> bool:
+        """Optionally keep this single model warm in Ollama (non-fatal if unreachable)."""
+        try:
+            _ollama_chat(
+                [{"role": "user", "content": "ping"}],
+                timeout=min(self._timeout, 30),
+                model=self.model,
+                keep_alive=keep_alive or self._keep_alive,
+            )
+            return True
+        except Exception:
+            return False
 
     def plan_mission(self, user_goal: str) -> Dict[str, Any]:
         """Not implemented at the adapter level.

@@ -26,8 +26,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
-from core.intelligence.error_handling import classify_error
-
 _URL_RE = re.compile(r"(https?://[^\s,;\"'>)]+)", re.IGNORECASE)
 _BARE_DOMAIN_RE = re.compile(
     r"\b([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.(?:com|org|net|edu|gov|io|ai|co|in|dev)(?:/[^\s,;\"'>)]*)?)\b",
@@ -322,12 +320,30 @@ class AppResolution:
         return asdict(self)
 
 
-def discover_registry_app_paths() -> Dict[str, str]:
+_REGISTRY_CACHE_LOCK_PATH_TTL = 60.0
+_REGISTRY_CACHE: Optional[Dict[str, str]] = None
+_REGISTRY_CACHE_TS: float = 0.0
+
+
+def clear_registry_app_cache() -> None:
+    """Clear the cached Windows Registry App Paths discovery map."""
+    global _REGISTRY_CACHE, _REGISTRY_CACHE_TS
+    _REGISTRY_CACHE = None
+    _REGISTRY_CACHE_TS = 0.0
+
+
+def discover_registry_app_paths(*, use_cache: bool = True, ttl_seconds: float = _REGISTRY_CACHE_LOCK_PATH_TTL) -> Dict[str, str]:
     """Dynamically discover installed Windows executables via Registry App Paths.
 
     Uses read-only stdlib ``winreg`` (zero extra dependencies, safe on non-Windows).
     Returns mapping of lowercase executable stem (e.g. ``'firefox'``) to full path.
+    Results are cached briefly (default 60s) to avoid repeated Registry scans per command.
     """
+    global _REGISTRY_CACHE, _REGISTRY_CACHE_TS
+    now = time.monotonic()
+    if use_cache and _REGISTRY_CACHE is not None and (now - _REGISTRY_CACHE_TS) < ttl_seconds:
+        return dict(_REGISTRY_CACHE)
+
     discovered: Dict[str, str] = {}
     if os.name != "nt":
         return discovered
@@ -365,6 +381,9 @@ def discover_registry_app_paths() -> Dict[str, str]:
                             continue
             except OSError:
                 continue
+    if use_cache:
+        _REGISTRY_CACHE = dict(discovered)
+        _REGISTRY_CACHE_TS = now
     return discovered
 
 

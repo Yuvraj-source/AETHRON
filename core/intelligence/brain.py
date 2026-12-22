@@ -1,5 +1,6 @@
 
 import json
+import os
 import re
 import urllib.request
 import urllib.error
@@ -14,6 +15,7 @@ from core.memory.memory_store import (
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 MODEL = "llama3.2:3b"
+DEFAULT_KEEP_ALIVE = os.environ.get("AETHRON_OLLAMA_KEEP_ALIVE", "15m")
 
 SYSTEM_PROMPT = """
 You are AETHRON, Yuvi's personal AI companion.
@@ -118,9 +120,9 @@ CATEGORY_ALIASES = {
 }
 
 
-def _ollama_chat(messages, timeout=180):
+def _ollama_chat(messages, timeout=180, model=None, keep_alive=None):
     payload = {
-        "model": MODEL,
+        "model": model or MODEL,
         "messages": messages,
         "stream": False,
         "options": {
@@ -128,6 +130,9 @@ def _ollama_chat(messages, timeout=180):
             "top_p": 0.9,
         },
     }
+    ka = DEFAULT_KEEP_ALIVE if keep_alive is None else keep_alive
+    if ka:
+        payload["keep_alive"] = ka
 
     request = urllib.request.Request(
         OLLAMA_URL,
