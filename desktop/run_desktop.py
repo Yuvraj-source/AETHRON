@@ -19,6 +19,16 @@ from desktop.controller import DesktopController  # noqa: E402
 
 
 def main() -> None:
+    # Ensure the single-instance background voice companion service is running
+    # independently of Tkinter so closing/minimizing the UI never kills listening.
+    try:
+        from core.voice.companion_client import CompanionClient
+        from desktop.settings import load_settings
+        settings = load_settings()
+        if settings.mic_enabled:
+            CompanionClient().spawn_service(wait_seconds=2.5)
+    except Exception:
+        pass
     controller = DesktopController(auto_start_wake=True)
     app = AethronDesktopApp(controller=controller)
     app.run()

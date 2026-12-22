@@ -1343,14 +1343,19 @@ class AethronDesktopApp:
             svc = st.get("service")
             startup_on = bool((st.get("startup") or {}).get("enabled"))
             if st.get("service_running") and isinstance(svc, dict):
+                mic_open = "OPEN" if svc.get("mic_stream_open") else "CLOSED"
+                wake_run = "RUNNING" if svc.get("wake_listener_running") else "STOPPED"
+                last_wake = svc.get("last_wake_at") or "none"
+                last_err = svc.get("last_mic_error") or "none"
                 txt = (
-                    f"● Running (PID {svc.get('pid')}) · State: {svc.get('state')} · "
-                    f"Mic: {'On' if svc.get('mic_enabled') else 'Muted'} · "
+                    f"● Mic stream: {mic_open} · Wake listener: {wake_run} · "
+                    f"State: {str(svc.get('state', '')).upper()} · PID {svc.get('pid')}\n"
+                    f"Last wake: {last_wake} · Last mic error: {last_err} · "
                     f"Startup: {'Enabled' if startup_on else 'Off'}"
                 )
             else:
                 txt = (
-                    f"○ Background service not running · "
+                    f"○ Mic stream: CLOSED · Wake listener: STOPPED · "
                     f"Startup: {'Enabled' if startup_on else 'Off'}"
                 )
             self.companion_status_lbl.configure(text=txt)

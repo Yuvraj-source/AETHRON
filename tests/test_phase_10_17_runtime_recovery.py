@@ -112,7 +112,7 @@ class TestPhase1017RuntimeRecovery(unittest.TestCase):
         ctrl.settings = DesktopSettings(voice_output_enabled=False)
         try:
             deadline = time.time() + 4.0
-            while time.time() < deadline and len(processed) < 2:
+            while time.time() < deadline and (len(processed) < 2 or len(spoken) < 3):
                 time.sleep(0.05)
             # Both turns processed after ONLY ONE wake call!
             self.assertEqual(wake_calls["n"], 1)
