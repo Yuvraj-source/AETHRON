@@ -107,11 +107,69 @@ class AppResolution:
     args: List[str] = field(default_factory=list)
     process_names: List[str] = field(default_factory=list)
     kind: str = "unknown"  # win32 | launcher | url | blocked | unknown
+    availability_status: str = "unknown"  # available_usable | not_installed | blocked_shell | discovery_failed | unknown
     found: bool = False
     reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def discover_registry_app_paths() -> Dict[str, str]:
+    """Dynamically discover installed Windows executables via Registry App Paths.
+
+    Uses read-only stdlib ``winreg`` (zero extra dependencies, safe on non-Windows).
+    Returns mapping of lowercase executable stem (e.g. ``'firefox'``) to full path.
+    """
+    discovered: Dict[str, str] = {}
+    if os.name != "nt":
+        return discovered
+    try:
+        import winreg
+    except ImportError:
+        return discovered
+
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for sub in (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+        ):
+            try:
+                with winreg.OpenKey(root, sub) as k:
+                    idx = 0
+                    while True:
+                        try:
+                            key_name = winreg.EnumKey(k, idx)
+                            idx += 1
+                        except OSError:
+                            break
+                        try:
+                            with winreg.OpenKey(k, key_name) as sk:
+                                val, _ = winreg.QueryValueEx(sk, None)
+                            exe_path = str(val or "").strip().strip('"')
+                            if not exe_path or not os.path.isfile(exe_path):
+                                continue
+                            stem = Path(exe_path).stem.lower()
+                            pname = Path(exe_path).name.lower()
+                            if pname in _BLOCKED_SHELLS or stem in _BLOCKED_SHELLS:
+                                continue
+                            discovered.setdefault(stem, exe_path)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return discovered
+
+
+def list_installed_browsers(*, registry_apps: Optional[Dict[str, str]] = None) -> List[str]:
+    """Return sorted list of installed browser names discovered dynamically."""
+    reg = registry_apps if registry_apps is not None else discover_registry_app_paths()
+    known_browser_stems = ("brave", "chrome", "firefox", "msedge", "opera", "vivaldi", "arc")
+    found: List[str] = []
+    for stem in known_browser_stems:
+        if stem in reg or shutil.which(f"{stem}.exe"):
+            found.append(stem)
+    return found
 
 
 @dataclass
@@ -160,14 +218,19 @@ def normalize_app_name(name: str) -> str:
     return cleaned
 
 
-def resolve_windows_application(name: str, *, project_root: Optional[Path] = None) -> AppResolution:
-    """Resolve an application name to a validated executable path safely."""
+def resolve_windows_application(
+    name: str,
+    *,
+    project_root: Optional[Path] = None,
+    registry_apps: Optional[Dict[str, str]] = None,
+) -> AppResolution:
+    """Resolve an application name dynamically via launcher, aliases, Registry App Paths, and PATH."""
     raw = normalize_app_name(name)
     low = raw.lower()
     if not low:
-        return AppResolution(app_name=raw, kind="unknown", found=False, reason="Empty application name.")
+        return AppResolution(app_name=raw, kind="unknown", availability_status="unknown", found=False, reason="Empty application name.")
     if low in _BLOCKED_SHELLS:
-        return AppResolution(app_name=raw, kind="blocked", found=False, reason="Unrestricted shell launch is blocked by safety policy.")
+        return AppResolution(app_name=raw, kind="blocked", availability_status="blocked_shell", found=False, reason="Unrestricted shell launch is blocked by safety policy.")
 
     # Special AETHRON desktop launcher resolution.
     if low == "aethron":
@@ -182,31 +245,50 @@ def resolve_windows_application(name: str, *, project_root: Optional[Path] = Non
                 args=[str(launcher)],
                 process_names=["python.exe", "pythonw.exe"],
                 kind="launcher",
+                availability_status="available_usable",
                 found=True,
                 reason="Resolved AETHRON desktop launcher.",
             )
-        return AppResolution(app_name="AETHRON", kind="unknown", found=False, reason="AETHRON launcher not found.")
+        return AppResolution(app_name="AETHRON", kind="unknown", availability_status="not_installed", found=False, reason="AETHRON launcher not found.")
 
-    # Known aliases.
+    reg = registry_apps if registry_apps is not None else discover_registry_app_paths()
+
+    # Known aliases (PATH, known path, then Registry App Paths).
     if low in _APP_ALIASES:
         candidates, proc_names = _APP_ALIASES[low]
         for cand in candidates:
             if os.path.isabs(cand) and os.path.isfile(cand):
-                return AppResolution(raw, cand, process_names=proc_names, kind="win32", found=True, reason="Resolved via known installation path.")
+                return AppResolution(raw, cand, process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via known installation path.")
             found = shutil.which(cand)
             if found:
-                return AppResolution(raw, found, process_names=proc_names, kind="win32", found=True, reason="Resolved via PATH.")
-        return AppResolution(raw, kind="unknown", found=False, reason=f"Application '{raw}' not found on system.")
+                return AppResolution(raw, found, process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via PATH.")
+            stem = Path(cand).stem.lower()
+            if stem in reg:
+                return AppResolution(raw, reg[stem], process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
+        return AppResolution(raw, kind="unknown", availability_status="not_installed", found=False, reason=f"Application '{raw}' not found on system.")
+
+    # Dynamic Windows Registry App Paths discovery (handles Firefox, Brave, Excel, PowerPoint, etc.).
+    compact = re.sub(r"[\s_\-]+", "", low)
+    if low in reg:
+        exe = reg[low]
+        return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
+    for stem, exe in reg.items():
+        if re.sub(r"[\s_\-]+", "", stem) == compact or (len(low) >= 4 and low in stem):
+            return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
+    # Handle branded names like "Mozilla Firefox" -> stem "firefox" or "Microsoft Excel" -> "excel".
+    for stem, exe in reg.items():
+        if len(stem) >= 4 and re.search(rf"\b{re.escape(stem)}\b", low):
+            return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
 
     # Generic installed executable on PATH.
     found = shutil.which(raw) or shutil.which(f"{raw}.exe")
     if found:
         pname = Path(found).name
         if pname.lower() in _BLOCKED_SHELLS:
-            return AppResolution(raw, kind="blocked", found=False, reason="Unrestricted shell launch is blocked.")
-        return AppResolution(raw, found, process_names=[pname], kind="win32", found=True, reason="Resolved via PATH.")
+            return AppResolution(raw, kind="blocked", availability_status="blocked_shell", found=False, reason="Unrestricted shell launch is blocked.")
+        return AppResolution(raw, found, process_names=[pname], kind="win32", availability_status="available_usable", found=True, reason="Resolved via PATH.")
 
-    return AppResolution(raw, kind="unknown", found=False, reason=f"Application '{raw}' is not recognized or installed on PATH.")
+    return AppResolution(raw, kind="unknown", availability_status="not_installed", found=False, reason=f"Application '{raw}' is not recognized or installed (checked Registry App Paths and PATH).")
 
 
 def is_process_running(process_names: Sequence[str]) -> Tuple[bool, List[str]]:
@@ -320,9 +402,11 @@ def open_url_in_default_browser(
         if norm_b and norm_b.lower() not in ("default", "web", "my"):
             b_res = resolve_windows_application(norm_b)
             if not b_res.found or b_res.kind == "blocked":
+                alts = list_installed_browsers()
+                alt_note = f" Available registered browsers: {', '.join(alts)}." if alts else ""
                 return WindowsActionResult(
                     action_kind="open_browser", target=url, status="app_not_found",
-                    error=f"Requested browser '{browser}' could not be resolved: {b_res.reason}",
+                    error=f"Requested browser '{browser}' could not be resolved: {b_res.reason}{alt_note}",
                 )
             cmd = [b_res.executable, url]
             try:
