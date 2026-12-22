@@ -30,7 +30,7 @@ from desktop.controller import (
 )
 from desktop.energy_core import EnergyCoreCanvas, SoundwaveCanvas, _AKARI_SANCTUARY_BG_PATH, _PIL_AVAILABLE
 from desktop.settings import VALID_PROVIDERS, VALID_THEMES, VALID_VOICE_MODES
-from desktop.theme import ThemePalette, get_theme, state_color, state_label
+from desktop.theme import ThemePalette, get_theme, is_light_theme, is_sakura_theme, state_color, state_label
 
 FONT_FAMILY = "Segoe UI"
 POLL_INTERVAL_MS = 60
@@ -116,8 +116,11 @@ class AethronDesktopApp:
     def _draw_yuvraj_watermark(self, geom: tuple[float, float, float, float], h: int) -> None:
         """Render vertical Japanese katakana 'ユブラジ' cleanly inside the left shoji pane."""
         self._sanctuary_canvas.delete("yuvraj_label")
-        if self.palette.name != "sakura":
+        if not is_sakura_theme(self.palette):
             return
+        light = is_light_theme(self.palette)
+        shadow_col = "#F5F0E6" if light else "#120E14"
+        fg_col = "#28263A" if light else "#EADEC6"
         font_sz = max(14, min(30, int(round(h * 0.036))))
         letters = "ユブラジ"
         y_start, y_end = 0.25, 0.58
@@ -127,20 +130,22 @@ class AethronDesktopApp:
             self._sanctuary_canvas.create_text(
                 lx + 1, ly + 2, text=ch,
                 font=("Yu Gothic", font_sz, "bold"),
-                fill="#120E14", tags="yuvraj_label",
+                fill=shadow_col, tags="yuvraj_label",
             )
             self._sanctuary_canvas.create_text(
                 lx, ly, text=ch,
                 font=("Yu Gothic", font_sz, "bold"),
-                fill="#EADEC6", tags="yuvraj_label",
+                fill=fg_col, tags="yuvraj_label",
             )
 
     def _draw_welcome_overlay_text(self, cx: float, core_cy: float) -> None:
         """Draw crisp seamless 'AKARI' heading and subtitle over the sanctuary canvas."""
         c = self._sanctuary_canvas
         c.delete("welcome_text")
-        if self.palette.name != "sakura":
+        if not is_sakura_theme(self.palette):
             return
+        light = is_light_theme(self.palette)
+        shadow_col = "#F5F0E6" if light else "#0D0A14"
         title_y = core_cy + 114
         sub_y = core_cy + 148
         title_txt = "AKARI"
@@ -148,7 +153,7 @@ class AethronDesktopApp:
         c.create_text(
             cx + 1, title_y + 2, text=title_txt,
             font=(FONT_FAMILY, 27, "bold"),
-            fill="#0D0A14", tags="welcome_text",
+            fill=shadow_col, tags="welcome_text",
         )
         c.create_text(
             cx, title_y, text=title_txt,
@@ -158,7 +163,7 @@ class AethronDesktopApp:
         c.create_text(
             cx + 1, sub_y + 1, text=sub_txt,
             font=(FONT_FAMILY, 11),
-            fill="#0D0A14", tags="welcome_text",
+            fill=shadow_col, tags="welcome_text",
         )
         c.create_text(
             cx, sub_y, text=sub_txt,
@@ -167,7 +172,7 @@ class AethronDesktopApp:
         )
 
     def _update_sanctuary_backdrop(self, *, force: bool = False) -> None:
-        """Render and smoothly resize the Japanese samurai sanctuary backdrop in Sakura mode."""
+        """Render and smoothly resize the Japanese samurai sanctuary backdrop in Sakura modes."""
         if self._destroyed or not hasattr(self, "_sanctuary_canvas"):
             return
         c = self._sanctuary_canvas
@@ -178,7 +183,7 @@ class AethronDesktopApp:
         core_sz = 176
         core_cy = max(112.0, h * 0.30)
 
-        if p.name != "sakura" or not _PIL_AVAILABLE or not _AKARI_SANCTUARY_BG_PATH.is_file():
+        if not is_sakura_theme(p) or not _PIL_AVAILABLE or not _AKARI_SANCTUARY_BG_PATH.is_file():
             c.delete("all")
             c.configure(bg=p.bg_root)
             self._sanctuary_photo = None
@@ -187,14 +192,14 @@ class AethronDesktopApp:
             self.welcome_core.set_backdrop_photo(None)
             self._welcome_inner.place(x=int(round(cx)), y=int(round(core_cy + 84)), anchor="center")
             self.welcome_core.place(x=int(round(cx)), y=int(round(core_cy)), anchor="center")
-            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 226)), anchor="center")
+            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 176)), anchor="n")
             return
 
         prev_w, prev_h = self._sanctuary_size
         if not force and self._sanctuary_photo is not None and abs(w - prev_w) < 12 and abs(h - prev_h) < 12:
             return
         try:
-            from PIL import Image, ImageFilter, ImageTk
+            from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
             if self._sanctuary_pil is None:
                 self._sanctuary_pil = Image.open(_AKARI_SANCTUARY_BG_PATH).convert("RGB")
@@ -207,14 +212,24 @@ class AethronDesktopApp:
             top = max(0, (nh - h) // 2)
             cropped = resized.crop((left, top, left + w, top + h)).convert("RGBA")
 
-            # Subtle feathered dark vignette ONLY behind center text/buttons (never blocking moon/sakura corners).
+            light = is_light_theme(p)
+            if light:
+                # Soft warm rice-paper daylight veil so sanctuary remains bright, peaceful, and visible.
+                veil = Image.new("RGBA", (w, h), (245, 240, 230, 88))
+                cropped = Image.alpha_composite(cropped, veil)
+            else:
+                # Subtle midnight indigo/plum wash to unify moonlit sanctuary with Dark theme surfaces.
+                veil = Image.new("RGBA", (w, h), (23, 24, 43, 38))
+                cropped = Image.alpha_composite(cropped, veil)
+
+            # Subtle feathered scrim ONLY behind center text/buttons (never blocking moon/sakura corners).
             overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            from PIL import ImageDraw
             drw = ImageDraw.Draw(overlay)
             rx = min(215, int(w * 0.19))
+            scrim_col = (245, 240, 230, 175) if light else (23, 24, 43, 140)
             drw.ellipse(
                 (int(cx - rx), int(core_cy + 78), int(cx + rx), int(core_cy + 292)),
-                fill=(13, 10, 22, 128),
+                fill=scrim_col,
             )
             overlay = overlay.filter(ImageFilter.GaussianBlur(radius=34))
             composited = Image.alpha_composite(cropped, overlay).convert("RGB")
@@ -239,7 +254,7 @@ class AethronDesktopApp:
             # Hide opaque boxed frame; float core + quick-action chips cleanly over the scene.
             self._welcome_inner.place_forget()
             self.welcome_core.place(x=int(round(cx)), y=int(round(core_cy)), anchor="center")
-            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 226)), anchor="center")
+            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 176)), anchor="n")
         except Exception:
             c.delete("all")
             c.configure(bg=p.bg_root)
@@ -300,13 +315,18 @@ class AethronDesktopApp:
 
     def _button_colors(self, kind: str) -> tuple[str, str, str]:
         p = self.palette
+        light = is_light_theme(p)
         if kind == "accent":
+            if light:
+                return "#C58A3A", "#FBF7F0", "#B57424"
             return p.accent_dim, p.text_primary, p.accent
         if kind == "danger":
-            return "#2D1920", "#FCA5A5", "#48222C"
+            if light:
+                return "#F6E1E4", "#9F2A38", "#ECD0D5"
+            return "#3B202C", "#FDA4AF", "#52293B"
         if kind == "ghost":
             return p.bg_root, p.text_secondary, p.bg_card
-        return p.bg_elevated, p.silver, p.bg_hover
+        return p.bg_elevated, (p.text_primary if light else p.silver), p.bg_hover
 
     def _make_btn(
         self,
@@ -348,7 +368,8 @@ class AethronDesktopApp:
             return
         bg, fg, hbg = self._button_colors(kind)
         if kind == "accent" and entering:
-            btn.configure(bg=hbg, fg=self.palette.bg_root)
+            hover_fg = "#FBF7F0" if is_light_theme(self.palette) else self.palette.bg_root
+            btn.configure(bg=hbg, fg=hover_fg)
         else:
             btn.configure(bg=hbg if entering else bg, fg=fg)
 
@@ -433,7 +454,7 @@ class AethronDesktopApp:
 
     def _build_nav_item(self, key: str, icon: str, caption: str) -> None:
         p = self.palette
-        holder = tk.Frame(self.rail, bg=p.bg_sidebar, height=62, cursor="hand2")
+        holder = tk.Frame(self.rail, bg=p.bg_sidebar, height=68, cursor="hand2")
         holder.pack(fill="x", pady=2)
         holder.pack_propagate(False)
 
@@ -481,7 +502,7 @@ class AethronDesktopApp:
 
     def _build_header(self) -> None:
         p = self.palette
-        self.header = tk.Frame(self.main_area, bg=p.bg_header, height=62, padx=22)
+        self.header = tk.Frame(self.main_area, bg=p.bg_header, height=70, padx=22)
         self.header.pack(fill="x")
         self.header.pack_propagate(False)
 
@@ -566,7 +587,7 @@ class AethronDesktopApp:
         ident = self.controller.identity_summary()
         self.welcome_title = tk.Label(
             welcome_inner,
-            text="AKARI" if p.name == "sakura" else ident["name"],
+            text="AKARI" if is_sakura_theme(p) else ident["name"],
             font=(FONT_FAMILY, 24, "bold"),
             fg=p.text_primary,
             bg=p.bg_root,
@@ -574,7 +595,7 @@ class AethronDesktopApp:
         self.welcome_title.pack(pady=(194, 0))
         self.welcome_sub = tk.Label(
             welcome_inner,
-            text='Say "Hey Akari" or type below.' if p.name == "sakura" else "Personal intelligence online. How can I help?",
+            text='Say "Hey Akari" or type below.' if is_sakura_theme(p) else "Personal intelligence online. How can I help?",
             font=(FONT_FAMILY, 11),
             fg=p.text_secondary,
             bg=p.bg_root,
@@ -1051,11 +1072,16 @@ class AethronDesktopApp:
             ac, text="APPEARANCE",
             font=(FONT_FAMILY, 8, "bold"), fg=p.text_muted, bg=p.bg_card,
         ).pack(anchor="w", pady=(0, 8))
-        self.theme_var = tk.StringVar(value=self.controller.settings.accent_theme)
+        current_theme = self.controller.settings.accent_theme
+        if current_theme in ("sakura", "sakura_dark"):
+            current_theme = "sakura_dark"
+        elif current_theme != "sakura_light":
+            current_theme = "sakura_light"
+        self.theme_var = tk.StringVar(value=current_theme)
         tr = tk.Frame(ac, bg=p.bg_card)
         tr.pack(fill="x")
-        # User-facing appearance selector: ONLY Sakura and Default.
-        for tvalue, tlabel in (("sakura", "Sakura"), ("cyan", "Default")):
+        # User-facing appearance selector: cohesive Japanese Light and Dark themes.
+        for tvalue, tlabel in (("sakura_light", "Light"), ("sakura_dark", "Dark")):
             tk.Radiobutton(
                 tr, text=tlabel, variable=self.theme_var, value=tvalue,
                 command=lambda t=tvalue: self._apply_theme(t),
@@ -1227,10 +1253,67 @@ class AethronDesktopApp:
             step_position=pos,
         )
 
+    def _build_color_map(self, old_p: ThemePalette, new_p: ThemePalette) -> Dict[str, str]:
+        """Build a case-insensitive hex color remap between two ThemePalettes."""
+        fields = (
+            "bg_root", "bg_header", "bg_sidebar", "bg_card", "bg_elevated",
+            "bg_input", "bg_user_msg", "bg_assistant_msg", "bg_system_msg",
+            "bg_hover", "border", "border_subtle", "text_primary",
+            "text_secondary", "text_muted", "silver", "accent",
+            "accent_secondary", "accent_dim", "accent_glow", "glow_outer",
+            "glow_mid", "status_ready", "status_thinking", "status_listening",
+            "status_speaking", "status_mission", "status_approval",
+            "status_error", "accent_violet",
+        )
+        mapping: Dict[str, str] = {}
+        for f in fields:
+            ov = str(getattr(old_p, f, "")).lower()
+            nv = str(getattr(new_p, f, ""))
+            if ov.startswith("#") and nv.startswith("#"):
+                mapping[ov] = nv
+        return mapping
+
+    def _retheme_widget_tree(self, widget: tk.Misc, color_map: Dict[str, str]) -> None:
+        """Recursively remap palette colors across every Tkinter widget without restart."""
+        color_opts = (
+            "bg", "background", "fg", "foreground",
+            "activebackground", "activeforeground",
+            "highlightbackground", "highlightcolor",
+            "insertbackground", "selectcolor", "selectbackground",
+            "selectforeground", "disabledforeground", "readonlybackground",
+            "troughcolor",
+        )
+        if not isinstance(widget, (EnergyCoreCanvas, SoundwaveCanvas, ttk.Widget)):
+            for opt in color_opts:
+                try:
+                    cur = str(widget.cget(opt)).lower()
+                except (tk.TclError, AttributeError):
+                    continue
+                if cur in color_map:
+                    try:
+                        widget.configure(**{opt: color_map[cur]})
+                    except tk.TclError:
+                        pass
+        for child in widget.winfo_children():
+            self._retheme_widget_tree(child, color_map)
+
     def _apply_theme(self, theme_name: str) -> None:
+        old_p = self.palette
         self.controller.set_accent_theme(theme_name)
         self.palette = get_theme(theme_name)
         p = self.palette
+        color_map = self._build_color_map(old_p, p)
+
+        # Keep root window background + every panel/view/card/label synchronized live.
+        self.root.configure(bg=p.bg_root)
+        self._retheme_widget_tree(self.root, color_map)
+
+        # Propagate updated palette reference to mounted sub-panels.
+        for panel_attr in ("intelligence_panel", "camera_panel", "live_testing_panel"):
+            panel = getattr(self, panel_attr, None)
+            if panel is not None and hasattr(panel, "palette"):
+                panel.palette = p
+
         self._configure_styles()
         self.orb.set_palette(p, bg=p.bg_header)
         self.welcome_core.set_palette(p, bg=p.bg_root)
@@ -1244,21 +1327,30 @@ class AethronDesktopApp:
         if hasattr(self, "_welcome_chips"):
             self._welcome_chips.configure(bg=p.bg_root)
         self.welcome_title.configure(
-            text="AKARI" if p.name == "sakura" else ident["name"],
+            text="AKARI" if is_sakura_theme(p) else ident["name"],
             fg=p.text_primary, bg=p.bg_root,
         )
         self.welcome_sub.configure(
-            text='Say "Hey Akari" or type below.' if p.name == "sakura" else "Personal intelligence online. How can I help?",
+            text='Say "Hey Akari" or type below.' if is_sakura_theme(p) else "Personal intelligence online. How can I help?",
             fg=p.text_secondary, bg=p.bg_root,
         )
         self._update_sanctuary_backdrop(force=True)
         self._select_view(self._active_view)
         self.composer_bar.configure(highlightbackground=p.border)
-        self.input_box.configure(insertbackground=p.accent)
+        self.input_box.configure(insertbackground=p.accent, bg=p.bg_card, fg=p.text_primary)
         for btn, kind in self._themed_buttons:
             bg, fg, hbg = self._button_colors(kind)
             btn.configure(bg=bg, fg=fg, activebackground=hbg)
         self._render_mission_list_rows()
+        if self._selected_mission_id:
+            selected = next((m for m in self._missions if m["id"] == self._selected_mission_id), None)
+            if selected:
+                self._render_mission_detail(selected)
+        if hasattr(self, "theme_var"):
+            if p.name in ("sakura_light", "sakura_dark"):
+                self.theme_var.set(p.name)
+            elif p.name == "sakura":
+                self.theme_var.set("sakura_dark")
 
     # -- mission rendering -----------------------------------------------
 

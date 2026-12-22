@@ -34,7 +34,7 @@ from desktop.controller import (
     STATE_UNAVAILABLE,
     STATE_WAITING_APPROVAL,
 )
-from desktop.theme import ThemePalette, state_color
+from desktop.theme import ThemePalette, is_sakura_theme, state_color
 
 
 class EnergyCoreCanvas(tk.Canvas):
@@ -131,14 +131,14 @@ class EnergyCoreCanvas(tk.Canvas):
             self.create_oval(c - g2, c - g2, c + g2, c + g2, fill=p.glow_mid, outline="")
             self.create_oval(c - g3, c - g3, c + g3, c + g3, fill=p.accent_glow, outline="")
         # Subtle drifting sakura blossom petals (non-compact hero core only).
-        if p.name == "sakura" and self._size >= 110:
+        if is_sakura_theme(p) and self._size >= 110:
             # Gentle drifting sakura blossom petals
             for idx in range(6):
                 drift_x = (self._angle * (0.35 + idx * 0.05) + idx * 31) % self._size
                 drift_y = (self._angle * (0.28 + idx * 0.04) + idx * 27) % self._size
                 px = drift_x
                 py = drift_y
-                petal_col = "#F472B6" if idx % 2 == 0 else "#FBCFE8"
+                petal_col = p.accent if idx % 2 == 0 else p.accent_glow
                 self.create_oval(px - 2.5, py - 1.5, px + 2.5, py + 1.5, fill=petal_col, outline="")
 
     def _get_akari_emblem(self, px_size: int):
@@ -160,7 +160,7 @@ class EnergyCoreCanvas(tk.Canvas):
 
     def _draw_akari_crest(self, c: float, r_max: float, pulse: float) -> bool:
         """Render the Akari crest centerpiece inside the Sakura hero core."""
-        if self._palette.name != "sakura" or self._size < 110:
+        if not is_sakura_theme(self._palette) or self._size < 110:
             return False
         em_px = int(r_max * (1.18 + pulse * 0.04))
         photo = self._get_akari_emblem(em_px)

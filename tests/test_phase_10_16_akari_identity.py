@@ -25,9 +25,16 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         self.assertEqual(WAKE_PHRASE, "hey akari")
         self.assertEqual(wake_listener.WAKE_PHRASE, "hey akari")
         self.assertIn("sakura", VALID_THEMES)
-        pal = get_theme("sakura")
-        self.assertEqual(pal.name, "sakura")
-        self.assertEqual(pal.accent, "#F472B6")
+        self.assertIn("sakura_light", VALID_THEMES)
+        self.assertIn("sakura_dark", VALID_THEMES)
+        pal_dark = get_theme("sakura_dark")
+        self.assertEqual(pal_dark.name, "sakura_dark")
+        self.assertEqual(pal_dark.bg_root, "#17182B")
+        self.assertEqual(pal_dark.accent, "#E99BC1")
+        pal_light = get_theme("sakura_light")
+        self.assertEqual(pal_light.name, "sakura_light")
+        self.assertEqual(pal_light.bg_root, "#F5F0E6")
+        self.assertEqual(pal_light.text_primary, "#28263A")
 
     def test_02_wake_acknowledgements_vary_without_immediate_repeat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,6 +149,59 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
             self.assertEqual(app.welcome_title.cget("text"), "AKARI")
             self.assertGreaterEqual(len(app._sanctuary_canvas.find_withtag("yuvraj_label")), 4)
             self.assertEqual(len(app._sanctuary_canvas.find_withtag("lantern_flame")), 0)
+        finally:
+            app._destroyed = True
+            root.destroy()
+
+    def test_06_light_and_dark_theme_switch_updates_entire_app(self) -> None:
+        import tkinter as tk
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from desktop.app import AethronDesktopApp
+        from desktop.settings import DesktopSettings
+
+        # New installation defaults to Light Japanese Sanctuary theme
+        defaults = DesktopSettings()
+        self.assertEqual(defaults.accent_theme, "sakura_light")
+
+        root = tk.Tk()
+        root.withdraw()
+        ctrl = MagicMock()
+        ctrl.settings = DesktopSettings(accent_theme="sakura_light")
+        ctrl.orchestrator = SimpleNamespace(_mission_engine=None, _mission_executor=None)
+        ctrl.goal_store = None
+        ctrl.proactive_scheduler = None
+        ctrl.goal_store_status = "unconfigured"
+        ctrl.goal_store_error = ""
+        ctrl.poll_event.return_value = None
+        ctrl.state = "ready"
+        app = AethronDesktopApp(controller=ctrl, root=root)
+        try:
+            # Verify Light theme applied across shell, chat, and sub-panels
+            self.assertEqual(root.cget("bg"), "#F5F0E6")
+            self.assertEqual(app.rail.cget("bg"), "#EAE0CF")
+            self.assertEqual(app.header.cget("bg"), "#EFE7D9")
+            self.assertEqual(app.chat_text.cget("bg"), "#F5F0E6")
+            self.assertEqual(app.intelligence_panel.cget("bg"), "#F5F0E6")
+
+            # Live switch to Dark Japanese Moonlit Sanctuary theme
+            app._apply_theme("sakura_dark")
+            self.assertEqual(root.cget("bg"), "#17182B")
+            self.assertEqual(app.rail.cget("bg"), "#1B192E")
+            self.assertEqual(app.header.cget("bg"), "#1E1B31")
+            self.assertEqual(app.chat_text.cget("bg"), "#17182B")
+            self.assertEqual(app.intelligence_panel.cget("bg"), "#17182B")
+            self.assertEqual(app.intelligence_panel.palette.name, "sakura_dark")
+            self.assertEqual(app.theme_var.get(), "sakura_dark")
+
+            # Live switch back to Light theme
+            app._apply_theme("sakura_light")
+            self.assertEqual(root.cget("bg"), "#F5F0E6")
+            self.assertEqual(app.rail.cget("bg"), "#EAE0CF")
+            self.assertEqual(app.chat_text.cget("bg"), "#F5F0E6")
+            self.assertEqual(app.intelligence_panel.cget("bg"), "#F5F0E6")
+            self.assertEqual(app.intelligence_panel.palette.name, "sakura_light")
+            self.assertEqual(app.theme_var.get(), "sakura_light")
         finally:
             app._destroyed = True
             root.destroy()

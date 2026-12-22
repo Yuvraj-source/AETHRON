@@ -15,7 +15,7 @@ DEFAULT_SETTINGS_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "desktop_settings.json"
 )
 
-VALID_THEMES = ("sakura", "cyan", "violet", "emerald")
+VALID_THEMES = ("sakura_light", "sakura_dark", "sakura", "cyan", "violet", "emerald")
 VALID_VOICE_MODES = ("standard", "command")
 VALID_PROVIDERS = ("ollama", "openai")
 
@@ -27,7 +27,7 @@ class DesktopSettings:
     provider: str = "ollama"
     voice_output_enabled: bool = False
     voice_mode: str = "standard"
-    accent_theme: str = "cyan"
+    accent_theme: str = "sakura_light"
     auto_refresh_missions: bool = True
 
     def sanitize(self) -> "DesktopSettings":
@@ -59,7 +59,7 @@ def load_settings(path: Optional[Path] = None) -> DesktopSettings:
             provider=str(raw.get("provider", "ollama")),
             voice_output_enabled=bool(raw.get("voice_output_enabled", False)),
             voice_mode=str(raw.get("voice_mode", "standard")),
-            accent_theme=str(raw.get("accent_theme", "cyan")),
+            accent_theme=str(raw.get("accent_theme", "sakura_light")),
             auto_refresh_missions=bool(raw.get("auto_refresh_missions", True)),
         )
         return settings.sanitize()
