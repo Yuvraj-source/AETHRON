@@ -217,6 +217,22 @@ class LiveTestingSessionManager:
             # action, target, and scope — never persistent trust, never budget_exhausted!
             if mode in (MODE_NORMAL, MODE_COGNITIVE_LOOP, MODE_ADAPTIVE_INVESTIGATION):
                 parsed_action = parse_local_task(task)
+                if parsed_action.kind == "blocked_policy":
+                    pdict = parsed_action.user_directed_plan or {}
+                    ver_code = str(pdict.get("status") or "blocked_policy")
+                    return LiveTestRecord(
+                        record_id=rid,
+                        task_description=task,
+                        timestamp=_now_iso(),
+                        execution_mode=mode,
+                        final_status=STATUS_BLOCKED,
+                        verification_status=ver_code,
+                        strategy=f"safety_block:{ver_code}",
+                        model_provider="local_os",
+                        output_text=parsed_action.scope_summary,
+                        errors=[parsed_action.scope_summary],
+                        latency_s=round(time.monotonic() - t0, 4),
+                    )
                 if parsed_action.kind == "clarification_required":
                     return LiveTestRecord(
                         record_id=rid,
@@ -501,9 +517,12 @@ class LiveTestingSessionManager:
         if st in ("completed_verified", "no_results") and verified:
             final_st = STATUS_COMPLETED_VERIFIED
             ver_st = "independently_verified" if st == "completed_verified" else "no_results_verified"
-        elif st == "completed_unverified":
+        elif st in ("completed_unverified", "draft_ready_unverified"):
             final_st = STATUS_COMPLETED_UNVERIFIED
-            ver_st = "launched_unverified"
+            ver_st = "launched_unverified" if st == "completed_unverified" else "draft_ready_unverified"
+        elif st in ("send_approval_required", "blocked_whatsapp_policy", "blocked_policy"):
+            final_st = STATUS_BLOCKED
+            ver_st = st
         elif st == "partial":
             final_st = STATUS_PARTIALLY_COMPLETED
             ver_st = "partial"

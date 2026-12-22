@@ -113,6 +113,7 @@ class ParsedLocalAction:
     requires_approval: bool = True
     scope_summary: str = ""
     contract: Optional[ExecutionContract] = None
+    user_directed_plan: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -122,6 +123,49 @@ def parse_local_task(task_description: str) -> ParsedLocalAction:
     """Conservatively parse natural-language local filesystem or browser requests."""
     text = (task_description or "").strip()
     low = text.lower()
+
+    # 0. Phase 10.14: Route user-directed workflows & WhatsApp exclusion FIRST so
+    # natural-language clauses ("Search YouTube for X and open the search results")
+    # are NEVER misparsed as Windows app names ("search results").
+    from core.automation.user_directed import plan_user_directed_action
+
+    ud_plan = plan_user_directed_action(text)
+    if ud_plan.blocked:
+        return ParsedLocalAction(
+            kind="blocked_policy",
+            target=ud_plan.target or text,
+            requires_approval=False,
+            scope_summary=ud_plan.reason,
+            user_directed_plan=ud_plan.to_dict(),
+        )
+    if ud_plan.action_kind in ("youtube_play", "gmail_compose", "browser_search"):
+        return ParsedLocalAction(
+            kind="user_directed",
+            target=ud_plan.target,
+            requires_approval=True,
+            scope_summary=ud_plan.reason,
+            user_directed_plan=ud_plan.to_dict(),
+        )
+    if ud_plan.action_kind in ("calculator", "notepad_note") and (
+        ud_plan.parameters.get("expression") or ud_plan.parameters.get("note")
+    ):
+        return ParsedLocalAction(
+            kind="user_directed",
+            target=ud_plan.target,
+            requires_approval=True,
+            scope_summary=ud_plan.reason,
+            user_directed_plan=ud_plan.to_dict(),
+        )
+    if ud_plan.action_kind == "clarification_required" and any(
+        k in low for k in ("youtube", "gmail", "email", "compose")
+    ):
+        return ParsedLocalAction(
+            kind="clarification_required",
+            target="",
+            requires_approval=False,
+            scope_summary=ud_plan.reason,
+            user_directed_plan=ud_plan.to_dict(),
+        )
 
     # 1. Browser launch request (http/https only) — preserve explicit 'in <browser>' choice!
     if any(k in low for k in ("browser", "navigate to", "open website", "open url")):
@@ -285,6 +329,39 @@ def execute_parsed_local_action(
     """Execute a parsed safe action ONLY when ``approved=True``."""
     if action.kind == "none":
         return {"status": "tool_unavailable", "verified": False, "error": "No matching safe local tool for this request."}
+
+    if action.kind == "blocked_policy":
+        pdict = action.user_directed_plan or {}
+        return {
+            "status": pdict.get("status", "blocked_policy"),
+            "verified": False,
+            "tool": "user_directed_automation",
+            "error": action.scope_summary or pdict.get("reason", "Blocked by safety policy."),
+        }
+
+    if action.kind == "user_directed" and action.user_directed_plan:
+        from core.automation.user_directed import (
+            AutomationActionPlan,
+            execute_user_directed_action,
+        )
+
+        if action.requires_approval and not approved:
+            return {
+                "status": "approval_required",
+                "verified": False,
+                "error": f"Explicit user approval required: {action.scope_summary}",
+            }
+        plan_obj = AutomationActionPlan(**action.user_directed_plan)
+        ures = execute_user_directed_action(plan_obj, approved=approved, browser_opener=browser_opener)
+        return {
+            "status": ures.status,
+            "verified": ures.verified,
+            "tool": "user_directed_automation",
+            "output": ures.output or ures.verification_note,
+            "error": ures.error,
+            "verification_note": ures.verification_note,
+            "metadata": ures.metadata,
+        }
 
     if action.requires_approval and not approved:
         return {

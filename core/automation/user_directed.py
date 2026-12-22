@@ -64,6 +64,44 @@ def is_whatsapp_target(text: str) -> bool:
     return bool(_WHATSAPP_RE.search(text or ""))
 
 
+def _extract_youtube_query(text: str) -> str:
+    """Extract the media/search query from varied natural-language YouTube requests."""
+    cleaned = (text or "").strip().rstrip(".,;:")
+    # Remove trailing action/target clauses that are NOT part of the search query.
+    cleaned = re.sub(
+        r"\s+(?:and\s+(?:open\s+(?:the\s+)?(?:search\s+)?results?|show\s+(?:the\s+)?results?|play\s+it|watch\s+it|select\s+(?:the\s+)?first\s+result))+$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\s+in\s+(?:my\s+|the\s+)?(?:firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    patterns = (
+        r"(?:open|launch|go\s+to)\s+(?:the\s+)?youtube\s+(?:search\s+)?results?\s+(?:for|of)\s+(.+)$",
+        r"(?:search|look\s+up|find)\s+(?:on\s+|in\s+)?youtube\s+(?:for\s+)?(.+)$",
+        r"(?:open|launch|go\s+to)\s+youtube(?:\s+in\s+(?:my\s+|the\s+)?(?:firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave))?\s+(?:and\s+)?(?:search(?:\s+for)?|find|play|watch|look\s+up)\s+(.+)$",
+        r"(?:play|watch|find|search(?:\s+for)?|look\s+up)\s+(?:the\s+(?:song|video|music|track)\s+)?(.+?)\s+(?:on|in)\s+youtube$",
+        r"(?:play|watch|find|search(?:\s+for)?)\s+(.+)$",
+    )
+    query = ""
+    for pat in patterns:
+        m = re.search(pat, cleaned, re.IGNORECASE)
+        if m:
+            query = m.group(1).strip().strip("\"'")
+            break
+    # Strip lingering wrapper phrases ("on youtube", leading "the song").
+    query = re.sub(r"\s+(?:on|in)\s+youtube$", "", query, flags=re.IGNORECASE).strip()
+    query = re.sub(r"^(?:the\s+)?(?:song|video|track|music)\s+", "", query, flags=re.IGNORECASE).strip()
+    query = re.sub(r"\s+for\s*$", "", query, flags=re.IGNORECASE).strip()
+    if query.lower() in ("", "youtube", "it", "search results", "the search results", "results", "song", "video"):
+        return ""
+    return query
+
+
 def safe_eval_arithmetic(expression: str) -> Optional[float]:
     """Safely evaluate basic arithmetic via ``ast`` (zero ``eval()`` / code exec)."""
     expr = (expression or "").strip().replace("×", "*").replace("÷", "/")
@@ -176,16 +214,17 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
     m_browser = re.search(r"\bin\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)\b", text, re.IGNORECASE)
     explicit_browser = normalize_app_name(m_browser.group(1)) if m_browser else ""
 
-    # 3. YouTube search / play workflow.
+    # 3. YouTube search / find / results / play workflow (general NL extraction).
     if "youtube" in low:
-        m_yt = re.search(
-            r"(?:play|search\s+(?:youtube\s+)?for|search\s+on\s+youtube\s+for|watch)\s+(.+?)(?:\s+and\s+play\s+it|\s+on\s+youtube|\s+in\s+(?:firefox|chrome|edge|brave))?[.,;:]?$",
-            text,
-            re.IGNORECASE,
-        )
-        query = m_yt.group(1).strip().strip("\"'") if m_yt else ""
-        query = re.sub(r"\s+and\s+play\s+it$", "", query, flags=re.IGNORECASE).strip()
-        if not query or query.lower() in ("youtube", "it"):
+        query = _extract_youtube_query(text)
+        if not query:
+            # Bare "open YouTube" without a search/play clause stays compatible with URL opener.
+            if re.fullmatch(r"\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:the\s+)?youtube(?:\s+in\s+(?:my\s+|the\s+)?(?:firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave))?[.,;:\s]*$", text, re.IGNORECASE):
+                return AutomationActionPlan(
+                    original_command=text, action_kind="unsupported",
+                    requires_approval=False, status="unsupported",
+                    reason="Plain YouTube launch handled by standard browser opener.",
+                )
             return AutomationActionPlan(
                 original_command=text,
                 action_kind="clarification_required",
