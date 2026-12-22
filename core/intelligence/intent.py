@@ -408,10 +408,16 @@ class IntentClassifier:
 
         # Direct action: the user wants something done now.
         has_target = bool(re.search(
-            r"\b(notepad|calculator|paint|file|email|message|document|laptop|"
-            r"phone|app|battery|wifi|volume|screenshot|screen|folder|"
-            r"downloads|documents|desktop|pictures|youtube|github|google|"
-            r"system|status|time|date|memory|memories|mission)\b", lower
+            r"\b(notepad|calculator|calc|paint|file|email|message|document|laptop|"
+            r"phone|app|application|program|battery|wifi|volume|screenshot|screen|folder|"
+            r"downloads|documents|desktop|pictures|youtube|github|google|wikipedia|chatgpt|"
+            r"website|url|browser|chrome|firefox|edge|brave|opera|safari|"
+            r"word|excel|powerpoint|power\s+point|ppt|pptx|onenote|outlook|acrobat|pdf|vlc|"
+            r"presentation|spreadsheet|slideshow|video|media|"
+            r"explorer|settings|task\s+manager|aethron|"
+            r"system|status|time|date|memory|memories|mission)\b|"
+            r"https?://|\b[a-z0-9\-]+\.(?:com|org|net|edu|gov|io|ai)\b",
+            lower,
         ))
         needs_clarification = not has_target
 

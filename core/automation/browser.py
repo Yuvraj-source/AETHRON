@@ -40,15 +40,24 @@ def validate_url(url: str) -> Optional[str]:
 
 
 def check_browser_capabilities() -> Dict[str, Any]:
-    """Inspect installed browser executables and automation libraries."""
-    chrome = next((p for p in _CHROME_PATHS if os.path.exists(p)), None)
-    edge = next((p for p in _EDGE_PATHS if os.path.exists(p)), None)
+    """Inspect installed browser executables (via Registry + known paths) and automation libraries."""
+    from core.automation.windows_apps import discover_registry_app_paths, list_installed_browsers
+
+    reg = discover_registry_app_paths()
+    installed = list_installed_browsers(registry_apps=reg)
+    chrome = reg.get("chrome") or next((p for p in _CHROME_PATHS if os.path.exists(p)), None)
+    edge = reg.get("msedge") or next((p for p in _EDGE_PATHS if os.path.exists(p)), None)
+    firefox = reg.get("firefox")
+    brave = reg.get("brave")
     playwright = importlib.util.find_spec("playwright") is not None
     selenium = importlib.util.find_spec("selenium") is not None
     return {
         "chrome_path": chrome,
         "edge_path": edge,
-        "browser_executable_found": bool(chrome or edge),
+        "firefox_path": firefox,
+        "brave_path": brave,
+        "installed_browsers": installed,
+        "browser_executable_found": bool(installed or chrome or edge),
         "playwright_installed": playwright,
         "selenium_installed": selenium,
         "interactive_browser_available": playwright,

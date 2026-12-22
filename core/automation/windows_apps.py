@@ -26,12 +26,216 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
+from core.intelligence.error_handling import classify_error
+
 _URL_RE = re.compile(r"(https?://[^\s,;\"'>)]+)", re.IGNORECASE)
+_BARE_DOMAIN_RE = re.compile(
+    r"\b([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.(?:com|org|net|edu|gov|io|ai|co|in|dev)(?:/[^\s,;\"'>)]*)?)\b",
+    re.IGNORECASE,
+)
 _OPEN_SPLIT_RE = re.compile(r"\b(?:and\s+then|then|and)\b", re.IGNORECASE)
 _OPEN_VERB_RE = re.compile(r"\b(?:open|launch|start)\s+(?:my\s+|the\s+)?(.+)", re.IGNORECASE)
+_LEADING_VERB_RE = re.compile(r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)?(open|launch|start)\b", re.IGNORECASE)
 
 # Blocked unrestricted shell binaries.
 _BLOCKED_SHELLS = frozenset({"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "wt", "wt.exe"})
+
+
+@dataclass(frozen=True)
+class AppIdentity:
+    """Product-identity metadata mapping natural-language names to Windows binaries."""
+
+    canonical_name: str
+    exe_stems: Tuple[str, ...]
+    aliases: Tuple[str, ...]
+    categories: Tuple[str, ...] = ()
+    vendor_tokens: Tuple[str, ...] = ()
+    process_names: Tuple[str, ...] = ()
+    known_paths: Tuple[str, ...] = ()
+    is_browser: bool = False
+
+
+# Generalized product-identity catalog (identity metadata, NOT phrase-specific hacks).
+_APP_IDENTITIES: Tuple[AppIdentity, ...] = (
+    AppIdentity(
+        canonical_name="Microsoft PowerPoint",
+        exe_stems=("powerpnt",),
+        aliases=("powerpoint", "mspowerpoint", "ppt", "pptx", "officepowerpoint"),
+        categories=("presentation", "presentations", "slides", "slideshow", "deck"),
+        vendor_tokens=("microsoft", "ms", "office"),
+        process_names=("POWERPNT.EXE",),
+        known_paths=(
+            r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\POWERPNT.EXE",
+        ),
+    ),
+    AppIdentity(
+        canonical_name="Microsoft Word",
+        exe_stems=("winword",),
+        aliases=("word", "msword", "doc", "docx", "officeword"),
+        categories=("wordprocessor", "documenteditor"),
+        vendor_tokens=("microsoft", "ms", "office"),
+        process_names=("WINWORD.EXE",),
+        known_paths=(
+            r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+        ),
+    ),
+    AppIdentity(
+        canonical_name="Microsoft Excel",
+        exe_stems=("excel",),
+        aliases=("excel", "msexcel", "xls", "xlsx", "officeexcel"),
+        categories=("spreadsheet", "spreadsheets", "sheet", "workbook"),
+        vendor_tokens=("microsoft", "ms", "office"),
+        process_names=("EXCEL.EXE",),
+        known_paths=(
+            r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\EXCEL.EXE",
+        ),
+    ),
+    AppIdentity(
+        canonical_name="Microsoft OneNote",
+        exe_stems=("onenote",),
+        aliases=("onenote", "msonenote"),
+        categories=("notes", "notebook", "notetaking"),
+        vendor_tokens=("microsoft", "ms", "office"),
+        process_names=("ONENOTE.EXE",),
+    ),
+    AppIdentity(
+        canonical_name="Firefox",
+        exe_stems=("firefox",),
+        aliases=("firefox", "mozillafirefox", "ff"),
+        categories=("browser", "webbrowser"),
+        vendor_tokens=("mozilla",),
+        process_names=("firefox.exe",),
+        is_browser=True,
+    ),
+    AppIdentity(
+        canonical_name="Google Chrome",
+        exe_stems=("chrome",),
+        aliases=("chrome", "googlechrome"),
+        categories=("browser", "webbrowser"),
+        vendor_tokens=("google",),
+        process_names=("chrome.exe",),
+        known_paths=(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ),
+        is_browser=True,
+    ),
+    AppIdentity(
+        canonical_name="Microsoft Edge",
+        exe_stems=("msedge",),
+        aliases=("edge", "msedge", "microsoftedge"),
+        categories=("browser", "webbrowser"),
+        vendor_tokens=("microsoft", "ms"),
+        process_names=("msedge.exe",),
+        known_paths=(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ),
+        is_browser=True,
+    ),
+    AppIdentity(
+        canonical_name="Brave",
+        exe_stems=("brave",),
+        aliases=("brave", "bravebrowser"),
+        categories=("browser", "webbrowser"),
+        vendor_tokens=("bravesoftware",),
+        process_names=("brave.exe",),
+        is_browser=True,
+    ),
+    AppIdentity(
+        canonical_name="Opera",
+        exe_stems=("opera",),
+        aliases=("opera", "operabrowser"),
+        categories=("browser", "webbrowser"),
+        process_names=("opera.exe",),
+        is_browser=True,
+    ),
+    AppIdentity(
+        canonical_name="Vivaldi",
+        exe_stems=("vivaldi",),
+        aliases=("vivaldi",),
+        categories=("browser", "webbrowser"),
+        process_names=("vivaldi.exe",),
+        is_browser=True,
+    ),
+    AppIdentity(
+        canonical_name="Calculator",
+        exe_stems=("calc",),
+        aliases=("calculator", "calc"),
+        vendor_tokens=("microsoft", "windows"),
+        process_names=("CalculatorApp.exe", "Calculator.exe", "calc.exe"),
+    ),
+    AppIdentity(
+        canonical_name="Notepad",
+        exe_stems=("notepad",),
+        aliases=("notepad",),
+        categories=("texteditor",),
+        vendor_tokens=("microsoft", "windows"),
+        process_names=("notepad.exe", "Notepad.exe"),
+    ),
+    AppIdentity(
+        canonical_name="Paint",
+        exe_stems=("mspaint", "paintdotnet"),
+        aliases=("paint", "mspaint", "paintdotnet", "paintnet"),
+        categories=("imageeditor", "drawing"),
+        vendor_tokens=("microsoft", "windows"),
+        process_names=("mspaint.exe", "paintdotnet.exe"),
+    ),
+    AppIdentity(
+        canonical_name="File Explorer",
+        exe_stems=("explorer",),
+        aliases=("explorer", "fileexplorer", "windowsfileexplorer"),
+        categories=("filemanager",),
+        vendor_tokens=("microsoft", "windows"),
+        process_names=("explorer.exe",),
+    ),
+    AppIdentity(
+        canonical_name="Adobe Acrobat",
+        exe_stems=("acrobat", "acrord32"),
+        aliases=("acrobat", "adobeacrobat", "acrobatreader", "adobereader"),
+        categories=("pdf", "pdfviewer", "pdfreader"),
+        vendor_tokens=("adobe",),
+        process_names=("Acrobat.exe", "AcroRd32.exe"),
+    ),
+    AppIdentity(
+        canonical_name="VLC Media Player",
+        exe_stems=("vlc",),
+        aliases=("vlc", "vlcmediaplayer", "videolan"),
+        categories=("mediaplayer", "videoplayer"),
+        vendor_tokens=("videolan",),
+        process_names=("vlc.exe",),
+    ),
+)
+
+
+def _compact_key(text: str) -> str:
+    """Normalize text for identity comparison by removing spaces/punctuation/separators."""
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def _resolve_identity_binary(
+    ident: AppIdentity,
+    reg: Dict[str, str],
+) -> Optional[Tuple[str, str, List[str]]]:
+    """Return ``(executable_path, source_reason, process_names)`` if ``ident`` is installed."""
+    for stem in ident.exe_stems:
+        if stem in reg:
+            exe = reg[stem]
+            pnames = list(ident.process_names) or [Path(exe).name]
+            return exe, "Resolved via Windows Registry App Paths.", pnames
+    for kp in ident.known_paths:
+        if os.path.isfile(kp):
+            pnames = list(ident.process_names) or [Path(kp).name]
+            return kp, "Resolved via known installation path.", pnames
+    for stem in ident.exe_stems:
+        found = shutil.which(f"{stem}.exe") or shutil.which(stem)
+        if found:
+            pnames = list(ident.process_names) or [Path(found).name]
+            return found, "Resolved via PATH.", pnames
+    return None
 
 # Reusable well-known Windows application aliases.
 _APP_ALIASES: Dict[str, Tuple[List[str], List[str]]] = {
@@ -107,9 +311,12 @@ class AppResolution:
     args: List[str] = field(default_factory=list)
     process_names: List[str] = field(default_factory=list)
     kind: str = "unknown"  # win32 | launcher | url | blocked | unknown
-    availability_status: str = "unknown"  # available_usable | not_installed | blocked_shell | discovery_failed | unknown
+    availability_status: str = "unknown"  # available_usable | not_installed | ambiguous | blocked_shell | discovery_failed | unknown
     found: bool = False
     reason: str = ""
+    canonical_name: str = ""
+    matched_by: str = ""
+    candidates: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -189,7 +396,7 @@ class WindowsActionResult:
 
 
 def resolve_website_alias(text: str) -> Optional[str]:
-    """Resolve an explicit http(s) URL or well-known website alias."""
+    """Resolve an explicit http(s) URL, well-known website alias, or bare domain."""
     m = _URL_RE.search(text or "")
     if m:
         url = m.group(1).rstrip(".,;:")
@@ -200,6 +407,13 @@ def resolve_website_alias(text: str) -> Optional[str]:
     for alias, url in _WEBSITE_ALIASES.items():
         if re.search(rf"\b{re.escape(alias)}\b", low):
             return url
+    dm = _BARE_DOMAIN_RE.search(low)
+    if dm:
+        dom = dm.group(1).rstrip(".,;:")
+        candidate = f"https://{dom}"
+        parsed = urlparse(candidate)
+        if parsed.scheme == "https" and parsed.netloc:
+            return candidate
     return None
 
 
@@ -252,41 +466,104 @@ def resolve_windows_application(
         return AppResolution(app_name="AETHRON", kind="unknown", availability_status="not_installed", found=False, reason="AETHRON launcher not found.")
 
     reg = registry_apps if registry_apps is not None else discover_registry_app_paths()
+    compact = _compact_key(raw)
 
-    # Known aliases (PATH, known path, then Registry App Paths).
+    # 1. Exact/compact product-identity match (handles "power point" -> POWERPNT.EXE,
+    #    "Microsoft PowerPoint", "PPT", "Mozilla Firefox", "Adobe Acrobat", etc.).
+    alias_hits: List[Tuple[AppIdentity, Tuple[str, str, List[str]]]] = []
+    alias_known_missing: Optional[AppIdentity] = None
+    for ident in _APP_IDENTITIES:
+        alias_keys = {_compact_key(ident.canonical_name)} | {_compact_key(a) for a in ident.aliases}
+        # Also allow vendor-stripped match like "microsoft power point" -> "powerpoint".
+        stripped = compact
+        for vt in ident.vendor_tokens:
+            if stripped.startswith(vt) and len(stripped) > len(vt):
+                stripped = stripped[len(vt):]
+        if compact in alias_keys or stripped in alias_keys:
+            resolved = _resolve_identity_binary(ident, reg)
+            if resolved is not None:
+                alias_hits.append((ident, resolved))
+            elif alias_known_missing is None:
+                alias_known_missing = ident
+
+    if len(alias_hits) == 1:
+        ident, (exe, reason, proc_names) = alias_hits[0]
+        return AppResolution(
+            ident.canonical_name, exe, process_names=proc_names, kind="win32",
+            availability_status="available_usable", found=True, reason=reason,
+            canonical_name=ident.canonical_name, matched_by="product_identity",
+        )
+    if len(alias_hits) > 1:
+        return AppResolution(
+            raw, kind="unknown", availability_status="ambiguous", found=False,
+            reason=f"Ambiguous application '{raw}'. Matching installed apps: {', '.join(i.canonical_name for i, _ in alias_hits)}.",
+            candidates=[i.canonical_name for i, _ in alias_hits],
+        )
+
+    # 2. Category/role match (e.g. "presentation application", "spreadsheet", "pdf viewer").
+    category_hits: List[Tuple[AppIdentity, Tuple[str, str, List[str]]]] = []
+    for ident in _APP_IDENTITIES:
+        cat_keys = {_compact_key(c) for c in ident.categories}
+        if compact in cat_keys:
+            resolved = _resolve_identity_binary(ident, reg)
+            if resolved is not None:
+                category_hits.append((ident, resolved))
+    if len(category_hits) == 1:
+        ident, (exe, reason, proc_names) = category_hits[0]
+        return AppResolution(
+            ident.canonical_name, exe, process_names=proc_names, kind="win32",
+            availability_status="available_usable", found=True,
+            reason=f"{reason} (matched category '{raw}')",
+            canonical_name=ident.canonical_name, matched_by="category_identity",
+        )
+    if len(category_hits) > 1:
+        names = [i.canonical_name for i, _ in category_hits]
+        return AppResolution(
+            raw, kind="unknown", availability_status="ambiguous", found=False,
+            reason=f"Multiple installed applications match '{raw}': {', '.join(names)}. Please specify which one.",
+            candidates=names,
+        )
+
+    if alias_known_missing is not None:
+        return AppResolution(
+            alias_known_missing.canonical_name, kind="unknown", availability_status="not_installed",
+            found=False,
+            reason=f"Application '{alias_known_missing.canonical_name}' is not installed or registered (checked Registry App Paths and PATH).",
+            canonical_name=alias_known_missing.canonical_name,
+        )
+
+    # 3. Legacy known aliases (for backward compatibility with tests mocking PATH).
     if low in _APP_ALIASES:
         candidates, proc_names = _APP_ALIASES[low]
         for cand in candidates:
             if os.path.isabs(cand) and os.path.isfile(cand):
-                return AppResolution(raw, cand, process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via known installation path.")
+                return AppResolution(raw, cand, process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via known installation path.", matched_by="legacy_alias")
             found = shutil.which(cand)
             if found:
-                return AppResolution(raw, found, process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via PATH.")
+                return AppResolution(raw, found, process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via PATH.", matched_by="legacy_alias")
             stem = Path(cand).stem.lower()
             if stem in reg:
-                return AppResolution(raw, reg[stem], process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
+                return AppResolution(raw, reg[stem], process_names=proc_names, kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.", matched_by="legacy_alias")
         return AppResolution(raw, kind="unknown", availability_status="not_installed", found=False, reason=f"Application '{raw}' not found on system.")
 
-    # Dynamic Windows Registry App Paths discovery (handles Firefox, Brave, Excel, PowerPoint, etc.).
-    compact = re.sub(r"[\s_\-]+", "", low)
+    # 4. Dynamic Windows Registry App Paths discovery (exact, compact, or word-boundary stem).
     if low in reg:
         exe = reg[low]
-        return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
+        return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.", matched_by="registry_exact")
     for stem, exe in reg.items():
-        if re.sub(r"[\s_\-]+", "", stem) == compact or (len(low) >= 4 and low in stem):
-            return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
-    # Handle branded names like "Mozilla Firefox" -> stem "firefox" or "Microsoft Excel" -> "excel".
+        if _compact_key(stem) == compact:
+            return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.", matched_by="registry_compact")
     for stem, exe in reg.items():
         if len(stem) >= 4 and re.search(rf"\b{re.escape(stem)}\b", low):
-            return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.")
+            return AppResolution(raw, exe, process_names=[Path(exe).name], kind="win32", availability_status="available_usable", found=True, reason="Resolved via Windows Registry App Paths.", matched_by="registry_stem_boundary")
 
-    # Generic installed executable on PATH.
+    # 5. Generic installed executable on PATH.
     found = shutil.which(raw) or shutil.which(f"{raw}.exe")
     if found:
         pname = Path(found).name
         if pname.lower() in _BLOCKED_SHELLS:
             return AppResolution(raw, kind="blocked", availability_status="blocked_shell", found=False, reason="Unrestricted shell launch is blocked.")
-        return AppResolution(raw, found, process_names=[pname], kind="win32", availability_status="available_usable", found=True, reason="Resolved via PATH.")
+        return AppResolution(raw, found, process_names=[pname], kind="win32", availability_status="available_usable", found=True, reason="Resolved via PATH.", matched_by="path")
 
     return AppResolution(raw, kind="unknown", availability_status="not_installed", found=False, reason=f"Application '{raw}' is not recognized or installed (checked Registry App Paths and PATH).")
 
@@ -446,17 +723,27 @@ def open_url_in_default_browser(
 
 
 def parse_open_intent_steps(task_description: str) -> List[Dict[str, str]]:
-    """Parse single or multi-step 'open X [in Y] [and then open Z]' requests generically."""
+    """Parse single or multi-step 'open X [in Y] [and [then] [open] Z]' requests generically."""
     text = (task_description or "").strip()
     if not text:
         return []
     steps: List[Dict[str, str]] = []
+    inherited_verb = False
     for raw_clause in _OPEN_SPLIT_RE.split(text):
         clause = raw_clause.strip().strip(".,;:")
-        m = _OPEN_VERB_RE.search(clause)
-        if not m:
+        if not clause:
             continue
-        target_phrase = m.group(1).strip().strip(".,;:")
+        m = _OPEN_VERB_RE.search(clause)
+        if m:
+            target_phrase = m.group(1).strip().strip(".,;:")
+            inherited_verb = True
+        elif inherited_verb and _LEADING_VERB_RE.match(text):
+            # Preserve implicit-verb targets like "Open PowerPoint and Excel".
+            target_phrase = re.sub(r"^(?:my|the)\s+", "", clause, flags=re.IGNORECASE).strip()
+        else:
+            continue
+        if not target_phrase:
+            continue
         # Explicit URLs and 'in <browser>' site phrases are always browser navigation.
         explicit_url = _URL_RE.search(target_phrase)
         m_in = re.search(r"\bin\s+(?:my\s+|the\s+)?([A-Za-z0-9_\- ]+)$", target_phrase, re.IGNORECASE)
@@ -468,7 +755,7 @@ def parse_open_intent_steps(task_description: str) -> List[Dict[str, str]]:
                 steps.append({"action_kind": "launch_app", "target": app_clean})
                 continue
 
-        # Check website URL or alias next, preserving any explicit 'in <browser>' target.
+        # Check website URL, alias, or bare domain next, preserving explicit 'in <browser>'.
         url = resolve_website_alias(target_phrase)
         if url:
             step_dict: Dict[str, str] = {"action_kind": "open_browser", "target": url}

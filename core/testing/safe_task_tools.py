@@ -19,9 +19,11 @@ from urllib.parse import urlparse
 
 from core.automation.windows_apps import (
     launch_windows_app,
+    normalize_app_name,
     open_url_in_default_browser,
     parse_open_intent_steps,
 )
+from core.intelligence.error_handling import classify_error
 from core.testing.goal_contract import (
     ExecutionContract,
     validate_contract_before_execution,
@@ -121,11 +123,23 @@ def parse_local_task(task_description: str) -> ParsedLocalAction:
     text = (task_description or "").strip()
     low = text.lower()
 
-    # 1. Browser launch request (http/https only).
+    # 1. Browser launch request (http/https only) — preserve explicit 'in <browser>' choice!
     if any(k in low for k in ("browser", "navigate to", "open website", "open url")):
         m_url = _URL_RE.search(text)
         if m_url:
             url = m_url.group(1).rstrip(".")
+            m_in = re.search(r"\bin\s+(?:my\s+|the\s+)?([A-Za-z0-9_\- ]+)[.,;:]?\s*$", text, re.IGNORECASE)
+            if m_in:
+                b_raw = normalize_app_name(m_in.group(1))
+                if b_raw and b_raw.lower() not in ("default", "web", "browser"):
+                    steps = [{"action_kind": "open_browser", "target": url, "browser": b_raw}]
+                    return ParsedLocalAction(
+                        kind="windows_open_steps",
+                        target=url,
+                        open_steps=steps,
+                        requires_approval=True,
+                        scope_summary=f"Open {url} explicitly in '{b_raw}' (no background scraping; no silent substitution).",
+                    )
             return ParsedLocalAction(
                 kind="open_browser",
                 target=url,
@@ -322,14 +336,22 @@ def execute_parsed_local_action(
             final = "completed_verified"
         else:
             final = "completed_unverified"
-        return {
+        err_text = "; ".join(r["error"] for r in step_results if r.get("error"))
+        result_dict: Dict[str, Any] = {
             "status": final,
             "verified": all_verified and not any_failed,
             "tool": "windows_apps",
             "steps": step_results,
             "output": "\n".join(out_lines),
-            "error": "; ".join(r["error"] for r in step_results if r.get("error")),
+            "error": err_text,
         }
+        if any_failed:
+            first_failed = next((r for r in step_results if r.get("error")), step_results[0])
+            result_dict["error_diagnosis"] = classify_error(
+                status=first_failed.get("status", final),
+                error_text=first_failed.get("error", err_text),
+            ).to_dict()
+        return result_dict
 
     if action.kind == "list_dir" or action.kind == "find_files":
         pass
