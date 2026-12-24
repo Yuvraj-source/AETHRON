@@ -689,7 +689,7 @@ class DesktopController:
                 print("[Voice:wake_detected] Wake phrase detected — starting active session.")
                 self._emit_voice_state("wake_detected", 'Wake phrase detected — active session started.')
                 if self._tts_available and not self._shutdown.is_set():
-                    t_ack = self.speak_text("I'm here, Master Yuvi.")
+                    t_ack = self.speak_text("I'm here. Listening.")
                     if t_ack is not None:
                         t_ack.join(timeout=4.0)
 
@@ -728,7 +728,7 @@ class DesktopController:
                     if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
                         print("[Voice:standby] User ended voice session.")
                         if self._tts_available:
-                            t_bye = self.speak_text("Standing by, Master Yuvi.")
+                            t_bye = self.speak_text("Standing by.")
                             if t_bye is not None:
                                 t_bye.join(timeout=4.0)
                         self._emit_voice_state("standby", "Returning to wake standby.")
@@ -883,7 +883,7 @@ class DesktopController:
                 time=_timestamp(),
             )
             return None
-        return self.speak_text("I'm here, Master Yuvi. AETHRON voice output is online.")
+        return self.speak_text("AETHRON voice output is online.")
 
     def stop_speaking(self) -> None:
         try:

@@ -142,7 +142,7 @@ class TestBackgroundVoiceCompanionService(unittest.TestCase):
             while time.time() < deadline and len(processed) < 2:
                 time.sleep(0.05)
             self.assertEqual(processed, ["Open YouTube", "What time is it?"])
-            self.assertIn("I'm here, Master Yuvi.", spoken)
+            self.assertIn("I'm here. Listening.", spoken)
             self.assertIn("Done: Open YouTube", spoken)
             self.assertIn("Done: What time is it?", spoken)
             # Only one wake phrase required for both commands!

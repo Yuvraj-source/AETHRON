@@ -39,11 +39,7 @@ CORE_IDLE_MS = 68
 CORE_MINIMIZED_MS = 350
 MISSION_POLL_MS = 15000
 
-WELCOME_PROMPTS = (
-    "What can you help me with today?",
-    "Search YouTube for relaxing instrumental music",
-    "What are my current goals and tasks?",
-)
+WELCOME_PROMPTS = ()
 
 
 def _step_icon(status: str, verification: Optional[str] = None) -> str:
@@ -192,7 +188,6 @@ class AethronDesktopApp:
             self.welcome_core.set_backdrop_photo(None)
             self._welcome_inner.place(x=int(round(cx)), y=int(round(core_cy + 84)), anchor="center")
             self.welcome_core.place(x=int(round(cx)), y=int(round(core_cy)), anchor="center")
-            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 176)), anchor="n")
             return
 
         prev_w, prev_h = self._sanctuary_size
@@ -228,7 +223,7 @@ class AethronDesktopApp:
             rx = min(215, int(w * 0.19))
             scrim_col = (245, 240, 230, 175) if light else (23, 24, 43, 140)
             drw.ellipse(
-                (int(cx - rx), int(core_cy + 78), int(cx + rx), int(core_cy + 292)),
+                (int(cx - rx), int(core_cy + 78), int(cx + rx), int(core_cy + 205)),
                 fill=scrim_col,
             )
             overlay = overlay.filter(ImageFilter.GaussianBlur(radius=34))
@@ -254,7 +249,6 @@ class AethronDesktopApp:
             # Hide opaque boxed frame; float core + quick-action chips cleanly over the scene.
             self._welcome_inner.place_forget()
             self.welcome_core.place(x=int(round(cx)), y=int(round(core_cy)), anchor="center")
-            self._welcome_chips.place(x=int(round(cx)), y=int(round(core_cy + 176)), anchor="n")
         except Exception:
             c.delete("all")
             c.configure(bg=p.bg_root)
@@ -672,21 +666,17 @@ class AethronDesktopApp:
             fg=p.text_secondary,
             bg=p.bg_root,
         )
-        self.welcome_sub.pack(pady=(4, 24))
+        self.welcome_sub.pack(pady=(4, 12))
 
+        self.welcome_state_lbl = tk.Label(
+            self.welcome_frame,
+            text="",
+            font=(FONT_FAMILY, 9, "bold"),
+            fg=p.accent,
+            bg=p.bg_root,
+        )
         chips = tk.Frame(self.welcome_frame, bg=p.bg_root, bd=0, highlightthickness=0)
         self._welcome_chips = chips
-        for prompt in WELCOME_PROMPTS:
-            chip = self._make_btn(
-                chips,
-                f"  {prompt}  ",
-                lambda txt=prompt: self._send_prompt_chip(txt),
-                kind="normal",
-                padx=14,
-                pady=8,
-                font_size=9,
-            )
-            chip.pack(pady=3, fill="x")
 
         self.welcome_frame.bind("<Configure>", self._on_welcome_resize)
         self._update_sanctuary_backdrop(force=True)
@@ -1817,6 +1807,22 @@ class AethronDesktopApp:
             self.voice_core.set_state(state)
             self.status_badge.configure(text=f"● {detail}", fg=col)
             self.rail_status_dot.configure(fg=col)
+            if hasattr(self, "welcome_state_lbl"):
+                _vis_map = {
+                    STATE_LISTENING: ("Listening...", p.status_listening),
+                    STATE_THINKING: ("Thinking...", p.status_thinking),
+                    STATE_EXECUTING_MISSION: ("Executing...", p.status_mission),
+                    STATE_SPEAKING: ("Speaking...", p.status_speaking),
+                    STATE_WAITING_APPROVAL: ("Awaiting approval", p.status_approval),
+                    STATE_ERROR: ("Microphone / service error", p.status_error),
+                    STATE_UNAVAILABLE: ("Unavailable", p.status_error),
+                }
+                if state in _vis_map:
+                    lbl_t, lbl_c = _vis_map[state]
+                    self.welcome_state_lbl.configure(text=lbl_t, fg=lbl_c, bg=p.bg_root)
+                    self.welcome_state_lbl.place(relx=0.5, rely=0.60, anchor="center")
+                else:
+                    self.welcome_state_lbl.place_forget()
             if state == STATE_LISTENING:
                 self.soundwave.set_mode("listening")
                 self.hint_label.configure(text="Listening for one utterance (push-to-talk)…")

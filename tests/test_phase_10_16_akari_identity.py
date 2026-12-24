@@ -64,7 +64,7 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
             # First launch in afternoon -> afternoon greeting (NOT morning!).
             self.assertEqual(
                 m1.get_due_greeting(now=afternoon),
-                "Good afternoon, Master Yuvi. I'm here and ready.",
+                "Good afternoon. I'm here and ready.",
             )
             # Same period across restart -> None (no duplicate greeting!).
             m2 = AkariGreetingManager(state_path=sp)
@@ -74,17 +74,17 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
             # Delivered once idle in evening.
             self.assertEqual(
                 m2.get_due_greeting(now=evening, is_busy=False),
-                "Good evening, Master Yuvi. I'm here and ready.",
+                "Good evening. I'm here and ready.",
             )
             # Night transition.
             self.assertEqual(
                 m2.get_due_greeting(now=night),
-                "Good evening, Master Yuvi. Ready whenever you need me.",
+                "Good evening, Yuvi. Ready whenever you need me.",
             )
             # Next morning transition.
             self.assertEqual(
                 m2.get_due_greeting(now=morning_next),
-                "Good morning, Master Yuvi. I'm here and ready.",
+                "Good morning, Yuvi. I'm here and ready.",
             )
 
 
@@ -303,11 +303,10 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         prompt = build_system_prompt(DEFAULT_IDENTITY)
         self.assertEqual(DEFAULT_IDENTITY.name, "AETHRON")
         self.assertEqual(DEFAULT_IDENTITY.companion_name, "Akari")
-        self.assertEqual(DEFAULT_IDENTITY.preferred_address, "Master Yuvi")
+        self.assertEqual(DEFAULT_IDENTITY.preferred_address, "Yuvi")
         self.assertIn("Akari", prompt)
         self.assertIn("AETHRON", prompt)
-        self.assertIn("Master Yuvi", prompt)
-        self.assertIn("Sensei Yuvi", prompt)
+        self.assertIn("Yuvi", prompt)
         self.assertIn("Never claim to be learning autonomously while idle", prompt)
         self.assertIn("when memory is enabled", prompt)
 

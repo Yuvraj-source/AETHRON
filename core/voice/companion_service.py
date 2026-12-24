@@ -538,7 +538,7 @@ class VoiceCompanionService:
 
                         # Speak wake ack (drain mic queue after playback so Akari never hears herself).
                         self._set_state(STATE_SPEAKING, "Acknowledging wake phrase.")
-                        self._tts_speak("I'm here, Master Yuvi.")
+                        self._tts_speak("I'm here. Listening.")
                         while not audio_q.empty():
                             try:
                                 audio_q.get_nowait()
@@ -571,7 +571,7 @@ class VoiceCompanionService:
                             low_t = transcript.lower().strip(" .!?")
                             if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
                                 self._set_state(STATE_SPEAKING, "Closing active voice session.")
-                                self._tts_speak("Standing by, Master Yuvi.")
+                                self._tts_speak("Standing by.")
                                 break
 
                             self._set_state(STATE_PROCESSING, f"Processing: {transcript}")
@@ -583,7 +583,7 @@ class VoiceCompanionService:
                                 self._set_state(STATE_ERROR, reply)
                             proc_ms = round((time.monotonic() - t_proc0) * 1000.0, 1)
                             if not reply:
-                                reply = "I didn't have a response for that, Master Yuvi."
+                                reply = "I didn't have a response for that."
                             with self._lock:
                                 self._last_reply = reply
 
@@ -667,7 +667,7 @@ class VoiceCompanionService:
                 self._session_active = True
             self._set_state(STATE_WAKE_DETECTED, 'Wake phrase detected ("Hey Akari").')
             self._set_state(STATE_SPEAKING, "Acknowledging wake phrase.")
-            self._tts_speak("I'm here, Master Yuvi.")
+            self._tts_speak("I'm here. Listening.")
 
             empty_turns = 0
             pending_audio = trailing
@@ -701,7 +701,7 @@ class VoiceCompanionService:
                 low_t = transcript.lower().strip(" .!?")
                 if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
                     self._set_state(STATE_SPEAKING, "Closing active voice session.")
-                    self._tts_speak("Standing by, Master Yuvi.")
+                    self._tts_speak("Standing by.")
                     break
 
                 self._set_state(STATE_PROCESSING, f"Processing: {transcript}")
@@ -712,7 +712,7 @@ class VoiceCompanionService:
                     self._set_state(STATE_ERROR, reply)
 
                 if not reply:
-                    reply = "I didn't have a response for that, Master Yuvi."
+                    reply = "I didn't have a response for that."
                 with self._lock:
                     self._last_reply = reply
 

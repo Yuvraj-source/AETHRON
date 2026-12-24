@@ -29,7 +29,7 @@ class TestPhase1017RuntimeRecovery(unittest.TestCase):
         reply = orch.process("Hey Akari, how are you?")
         self.assertEqual(
             reply,
-            "I'm doing well, Master Yuvi. I'm here and ready to help. How are you?",
+            "I'm doing well and ready to help. How are you?",
         )
         self.assertNotIn("batter", reply.lower())
         mock_provider.chat.assert_not_called()
@@ -65,13 +65,12 @@ class TestPhase1017RuntimeRecovery(unittest.TestCase):
 
         blocked = orch.process("Open WhatsApp")
         self.assertIn("[awaiting_approval]", blocked)
-        self.assertIn("Master Yuvi, this action requires your approval because it involves WhatsApp. Do you approve?", blocked)
+        self.assertIn("This action requires your approval because it involves WhatsApp. Do you approve?", blocked)
         cancelled = orch.process("no")
         self.assertIn("[blocked_policy]", cancelled)
         self.assertIn("Nothing was executed", cancelled)
 
         time_reply = orch.process("What time is it?")
-        self.assertIn("Master Yuvi", time_reply)
         self.assertTrue(any(tag in time_reply for tag in ("AM", "PM")))
 
     def test_04_continuous_voice_session_multi_turn_and_auto_tts(self) -> None:
@@ -121,7 +120,7 @@ class TestPhase1017RuntimeRecovery(unittest.TestCase):
             self.assertEqual(wake_calls["n"], 1)
             self.assertEqual(processed, ["Open YouTube", "What time is it?"])
             # Both voice replies were spoken audibly even though global voice_output_enabled=False!
-            self.assertIn("I'm here, Master Yuvi.", spoken)
+            self.assertIn("I'm here. Listening.", spoken)
             self.assertIn("Reply to: Open YouTube", spoken)
             self.assertIn("Reply to: What time is it?", spoken)
         finally:

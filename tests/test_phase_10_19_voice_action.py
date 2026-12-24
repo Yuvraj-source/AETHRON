@@ -23,7 +23,7 @@ class TestPhase1019VoiceAction(unittest.TestCase):
             "Hey Akira, please open Chrome and play a Justin Bieber song on YouTube.",
             "Can you play a Justin Bieber song on YouTube?",
         ]
-        with patch("core.automation.windows_apps.open_url_in_default_browser", return_value=fake_ok) as mock_open:
+        with patch("core.automation.user_directed.open_url_in_default_browser", return_value=fake_ok) as mock_open:
             t0 = time.monotonic()
             for phrase in phrases:
                 reply = orch.process(phrase)
@@ -37,7 +37,7 @@ class TestPhase1019VoiceAction(unittest.TestCase):
         t1 = time.monotonic()
         clock_reply = orch.process("Akari, what time is it?")
         clock_ms = (time.monotonic() - t1) * 1000.0
-        self.assertIn("Master Yuvi", clock_reply)
+        self.assertTrue(any(tag in clock_reply for tag in ("AM", "PM")))
         self.assertLess(clock_ms, 200.0)
         mock_provider.chat.assert_not_called()
 

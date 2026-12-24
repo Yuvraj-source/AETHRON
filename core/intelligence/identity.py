@@ -22,7 +22,7 @@ class AethronIdentity:
     companion_name: str = "Akari"
     created_by: str = "Yuvi"
     user_full_name: str = "Yuvraj"
-    preferred_address: str = "Master Yuvi"
+    preferred_address: str = "Yuvi"
     role: str = "personal AI companion"
     environment: str = "Windows (current operating environment, not identity)"
 
@@ -145,7 +145,7 @@ GREETING_RESPONSE = (
 )
 
 AKARI_GREETING_RESPONSE = (
-    "I'm doing well, Master Yuvi. I'm here and ready to help. How are you?"
+    "I'm doing well and ready to help. How are you?"
 )
 
 _GREETING_PATTERN = re.compile(
@@ -194,10 +194,9 @@ def build_system_prompt(identity: Optional[AethronIdentity] = None) -> str:
     sections.append(f"- {identity.environment}.")
     sections.append(f"- Help {identity.created_by} with personal and professional goals.")
     sections.append(
-        f"- Primary form of address: '{identity.preferred_address}'. "
-        "You may also use 'Master' naturally in concise responses, and 'Sensei Yuvi' "
-        "occasionally when a Japanese-inspired tone fits. Do not insert a title into every sentence "
-        "or sound theatrical. Never confuse your identity with the user's identity."
+        "- Address the user naturally. Do NOT use titles like 'Master', 'Master Yuvi', or 'Sensei'. "
+        "You may use 'Yuvi' occasionally when natural, without forcing it into every response. "
+        "Never confuse your identity with the user's identity."
     )
 
     sections.append("\nPERSONALITY:")
@@ -228,7 +227,7 @@ def build_system_prompt(identity: Optional[AethronIdentity] = None) -> str:
 
     sections.append("\nAVAILABLE DESKTOP & BROWSER CAPABILITIES:")
     sections.append(
-        "- You are NOT a text-only AI. AETHRON has a real local Windows desktop and browser "
+        f"- You are NOT a text-only AI. {identity.name} has a real local Windows desktop and browser "
         "automation layer for opening permitted applications (e.g. Chrome, Notepad, Calculator), "
         "opening websites, searching YouTube/web, and running safe local calculations."
     )

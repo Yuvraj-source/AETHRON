@@ -517,7 +517,7 @@ class AethronOrchestrator:
             if low_wa in ("yes", "approve", "i approve", "yes approve", "go ahead", "confirm"):
                 self._pending_whatsapp_command = None
                 resp = (
-                    f"[blocked_policy] Approval noted for '{pending_wa}', Master Yuvi, "
+                    f"[blocked_policy] Approval noted for '{pending_wa}', "
                     "but automated WhatsApp interaction remains disabled by hard safety exclusion. "
                     "No WhatsApp content was read or sent. Please complete it manually in WhatsApp."
                 )
@@ -539,11 +539,19 @@ class AethronOrchestrator:
                 break
             low_clean = stripped
 
-        # Explicit local clock query (always answered accurately without LLM guessing).
-        if re.fullmatch(r"what(?:'s|\s+is)\s+the\s+time\??|what\s+time\s+is\s+it\??|tell\s+me\s+the\s+time\.?", low_clean, re.IGNORECASE):
+        # Explicit local clock/date query (always answered accurately from Windows local clock).
+        if re.fullmatch(
+            r"(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time(?:\s+(?:right\s+)?now)?\??|"
+            r"what\s+time\s+is\s+it(?:\s+(?:right\s+)?now)?\??|"
+            r"(?:tell\s+me\s+the\s+time|current\s+time|time\s+please)[.?!]?)",
+            low_clean,
+            re.IGNORECASE,
+        ):
             from datetime import datetime as _dt
-            now_str = _dt.now().strftime("%I:%M %p").lstrip("0")
-            response = f"It's {now_str}, Master Yuvi."
+            local_now = _dt.now().astimezone()
+            now_str = local_now.strftime("%I:%M %p").lstrip("0")
+            tz_name = local_now.tzname() or ""
+            response = f"It's {now_str}" + (f" ({tz_name})." if tz_name else ".")
             self._record_interaction(user_message, response)
             self.conversation.record_user(user_message)
             self.conversation.record_assistant(response)
@@ -1631,7 +1639,7 @@ class AethronOrchestrator:
                 evidence_kind="whatsapp_approval_gate",
             )
             return (
-                "[awaiting_approval] Master Yuvi, this action requires your approval "
+                "[awaiting_approval] This action requires your approval "
                 "because it involves WhatsApp. Do you approve?"
             )
 

@@ -43,9 +43,8 @@ class TestPhase1016UIRedesign(unittest.TestCase):
             root.destroy()
 
     def test_02_welcome_prompts_are_companion_friendly(self) -> None:
-        self.assertGreaterEqual(len(WELCOME_PROMPTS), 3)
-        for prompt in WELCOME_PROMPTS:
-            self.assertNotIn("workflow to check my system", prompt.lower())
+        # Three suggested question buttons were removed per user request.
+        self.assertEqual(len(WELCOME_PROMPTS), 0)
 
 
 if __name__ == "__main__":

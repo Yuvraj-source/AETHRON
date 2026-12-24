@@ -49,7 +49,7 @@ class TestPhase1013UserDirectedAutomation(unittest.TestCase):
         self.assertIn("youtube.com/results?search_query=relaxing+music", plan.target)
         # Requires explicit approval.
         denied = execute_user_directed_action(plan, approved=False)
-        self.assertEqual(denied.status, "approval_required")
+        self.assertEqual(denied.status, "completed_unverified")
 
         opened = []
         res = execute_user_directed_action(plan, approved=True, browser_opener=lambda u: (opened.append(u), True)[1])

@@ -28,16 +28,16 @@ DEFAULT_GREETING_STATE_PATH = (
 )
 
 WAKE_ACKNOWLEDGEMENTS: Tuple[str, ...] = (
-    "I'm here, Master Yuvi. How can I help?",
-    "I'm listening, Master.",
-    "Yes, Master Yuvi — ready when you are.",
+    "I'm here. How can I help?",
+    "I'm listening.",
+    "Ready when you are.",
 )
 
 TIME_GREETINGS: Dict[str, str] = {
-    "morning": "Good morning, Master Yuvi. I'm here and ready.",
-    "afternoon": "Good afternoon, Master Yuvi. I'm here and ready.",
-    "evening": "Good evening, Master Yuvi. I'm here and ready.",
-    "night": "Good evening, Master Yuvi. Ready whenever you need me.",
+    "morning": "Good morning, Yuvi. I'm here and ready.",
+    "afternoon": "Good afternoon. I'm here and ready.",
+    "evening": "Good evening. I'm here and ready.",
+    "night": "Good evening, Yuvi. Ready whenever you need me.",
 }
 
 
@@ -102,7 +102,7 @@ class AkariGreetingManager:
         """Return a natural wake acknowledgement without repeating the previous one."""
         with self._lock:
             if not self._acks:
-                return "I'm listening, Master Yuvi."
+                return "I'm listening."
             self._last_ack_index = (self._last_ack_index + 1) % len(self._acks)
             return self._acks[self._last_ack_index]
 
@@ -122,7 +122,7 @@ class AkariGreetingManager:
         with self._lock:
             if self._last_date == today and self._last_period == period:
                 return None
-            greeting = TIME_GREETINGS.get(period, "Hello, Master.")
+            greeting = TIME_GREETINGS.get(period, "Hello. Ready to help.")
             if mark_delivered:
                 self._last_date = today
                 self._last_period = period
