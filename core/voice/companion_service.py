@@ -97,11 +97,39 @@ class VoiceCompanionService:
         self._last_error: str = ""
         self._last_mic_error: str = ""
         self._last_wake_at: str = ""
+        self._last_wake_phrase: str = ""
+        self._last_rms: float = 0.0
+        self._mic_device: str = ""
+        self._output_device: str = ""
+        self._tts_backend: str = ""
+        self._stt_ready: bool = False
         self._mic_stream_open: bool = False
         self._wake_listener_running: bool = False
         self._session_active: bool = False
         self._started_at: float = time.time()
         self._events: Deque[Dict[str, Any]] = deque(maxlen=40)
+
+        # Probe real initial device/backend info once (never fake healthy status).
+        try:
+            from core.voice import voice_engine
+            self._tts_backend = voice_engine.tts_backend_name()
+        except Exception:
+            self._tts_backend = "unavailable"
+        try:
+            import importlib.util
+            self._stt_ready = bool(
+                importlib.util.find_spec("faster_whisper") is not None
+                and importlib.util.find_spec("numpy") is not None
+            )
+        except Exception:
+            self._stt_ready = False
+        try:
+            import sounddevice as sd
+            out_idx = sd.default.device[1]
+            if out_idx is not None and out_idx >= 0:
+                self._output_device = str(sd.query_devices(out_idx)["name"])
+        except Exception:
+            self._output_device = ""
 
         self._server_sock: Optional[socket.socket] = None
         self._ipc_thread: Optional[threading.Thread] = None
@@ -137,6 +165,13 @@ class VoiceCompanionService:
                 "wake_active": self._mic_enabled.is_set() and not self._shutdown.is_set(),
                 "session_active": self._session_active,
                 "last_wake_at": self._last_wake_at,
+                "last_wake_phrase": self._last_wake_phrase,
+                "last_rms": round(self._last_rms, 5),
+                "mic_device": self._mic_device,
+                "output_device": self._output_device,
+                "stt_ready": self._stt_ready,
+                "tts_backend": self._tts_backend,
+                "idle_timeout_s": self.idle_timeout_s,
                 "last_transcript": self._last_transcript,
                 "last_reply": self._last_reply,
                 "last_error": self._last_error,
@@ -241,6 +276,13 @@ class VoiceCompanionService:
         if cmd == "set_mic_enabled":
             self.set_mic_enabled(bool(payload.get("enabled", True)))
             return {"ok": True, "status": self.status()}
+        if cmd == "set_idle_timeout":
+            try:
+                val = float(payload.get("seconds", self.idle_timeout_s))
+                self.idle_timeout_s = max(5.0, min(300.0, val))
+                return {"ok": True, "status": self.status()}
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "Invalid idle timeout value"}
         if cmd in ("mute", "stop_standby"):
             self.set_mic_enabled(False)
             return {"ok": True, "status": self.status()}
@@ -413,6 +455,13 @@ class VoiceCompanionService:
                         pass
 
             try:
+                from core.audio.audio_manager import _get_candidates
+                cands = _get_candidates()
+                mic_label = f"[{cands[0][1]}] {cands[0][2]} ({cands[0][3]})" if cands else ""
+            except Exception:
+                mic_label = ""
+
+            try:
                 with open_input_stream(
                     samplerate=SAMPLE_RATE,
                     blocksize=1600,
@@ -423,16 +472,30 @@ class VoiceCompanionService:
                     with self._lock:
                         self._mic_stream_open = True
                         self._wake_listener_running = True
+                        self._mic_device = mic_label
                         self._last_mic_error = ""
                     recognizer = KaldiRecognizer(vosk_model, SAMPLE_RATE, grammar)
                     recognizer.SetWords(True)
-                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari"')
+                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
 
                     while not self._shutdown.is_set() and self._mic_enabled.is_set():
                         try:
                             raw = audio_q.get(timeout=0.25)
                         except _queue.Empty:
                             continue
+
+                        # Track lightweight live RMS level without allocating large buffers.
+                        try:
+                            import array as _arr
+                            samples = _arr.array("h")
+                            samples.frombytes(raw)
+                            if samples:
+                                mean_sq = sum(s * s for s in samples) / len(samples)
+                                rms_val = (mean_sq ** 0.5) / 32768.0
+                                with self._lock:
+                                    self._last_rms = rms_val
+                        except Exception:
+                            pass
 
                         if not recognizer.AcceptWaveform(raw):
                             continue
@@ -454,6 +517,7 @@ class VoiceCompanionService:
                         with self._lock:
                             self._session_active = True
                             self._last_wake_at = datetime.now().strftime("%H:%M:%S")
+                            self._last_wake_phrase = cleaned
                         self._set_state(STATE_WAKE_DETECTED, f'Wake phrase detected ({cleaned!r}, conf={conf:.2f}).')
 
                         # Speak wake ack (drain mic queue after playback so Akari never hears herself).

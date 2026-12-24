@@ -1274,6 +1274,10 @@ class AethronDesktopApp:
             kind="danger", padx=12, pady=6,
         ).pack(side="left", padx=(0, 8))
         self._make_btn(
+            vbtn_row, "Restart Service", self._restart_companion_from_ui,
+            padx=12, pady=6,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
             vbtn_row, "Refresh Status", self._refresh_companion_status_ui,
             padx=12, pady=6,
         ).pack(side="left", padx=(0, 8))
@@ -1335,6 +1339,10 @@ class AethronDesktopApp:
         self.controller.stop_companion_service()
         self._refresh_companion_status_ui()
 
+    def _restart_companion_from_ui(self) -> None:
+        self.controller.restart_companion_service()
+        self._refresh_companion_status_ui()
+
     def _refresh_companion_status_ui(self) -> None:
         if not hasattr(self, "companion_status_lbl"):
             return
@@ -1346,16 +1354,24 @@ class AethronDesktopApp:
                 mic_open = "OPEN" if svc.get("mic_stream_open") else "CLOSED"
                 wake_run = "RUNNING" if svc.get("wake_listener_running") else "STOPPED"
                 last_wake = svc.get("last_wake_at") or "none"
+                last_phrase = svc.get("last_wake_phrase") or "—"
                 last_err = svc.get("last_mic_error") or "none"
+                mic_dev = svc.get("mic_device") or "default"
+                out_dev = svc.get("output_device") or "default"
+                tts_b = svc.get("tts_backend") or "unknown"
+                rms = svc.get("last_rms", 0.0)
+                last_tx = svc.get("last_transcript") or "—"
                 txt = (
-                    f"● Mic stream: {mic_open} · Wake listener: {wake_run} · "
+                    f"● Mic stream: {mic_open} · Wake detector: {wake_run} · "
                     f"State: {str(svc.get('state', '')).upper()} · PID {svc.get('pid')}\n"
-                    f"Last wake: {last_wake} · Last mic error: {last_err} · "
-                    f"Startup: {'Enabled' if startup_on else 'Off'}"
+                    f"Input: {mic_dev} (rms={rms}) · Output: {out_dev}\n"
+                    f"Last wake: {last_wake} ({last_phrase}) · Last transcript: {last_tx}\n"
+                    f"STT: {'Ready' if svc.get('stt_ready') else 'Missing'} · TTS: {tts_b} · "
+                    f"Last error: {last_err} · Startup: {'Enabled' if startup_on else 'Off'}"
                 )
             else:
                 txt = (
-                    f"○ Mic stream: CLOSED · Wake listener: STOPPED · "
+                    f"○ Background runtime: STOPPED · Mic stream: CLOSED · Wake detector: STOPPED · "
                     f"Startup: {'Enabled' if startup_on else 'Off'}"
                 )
             self.companion_status_lbl.configure(text=txt)

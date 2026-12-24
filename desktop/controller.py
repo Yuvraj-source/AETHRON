@@ -1041,6 +1041,13 @@ class DesktopController:
         from core.voice.companion_client import CompanionClient
         return CompanionClient().shutdown_service()
 
+    def restart_companion_service(self) -> bool:
+        import time as _t
+        self.stop_wake_standby()
+        self.stop_companion_service()
+        _t.sleep(0.5)
+        return self.start_companion_service()
+
     def shutdown(self) -> None:
         """Stop active UI-owned voice operations cleanly.
 
