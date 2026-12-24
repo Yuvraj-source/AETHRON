@@ -226,6 +226,18 @@ def build_system_prompt(identity: Optional[AethronIdentity] = None) -> str:
     for rule in identity.operational_constraints:
         sections.append(f"- {rule}")
 
+    sections.append("\nAVAILABLE DESKTOP & BROWSER CAPABILITIES:")
+    sections.append(
+        "- You are NOT a text-only AI. AETHRON has a real local Windows desktop and browser "
+        "automation layer for opening permitted applications (e.g. Chrome, Notepad, Calculator), "
+        "opening websites, searching YouTube/web, and running safe local calculations."
+    )
+    sections.append(
+        "- Never claim you are 'a text-based AI' incapable of opening apps or websites. "
+        "At the same time, never claim an action was completed unless the executor actually ran it "
+        "and reported its status. WhatsApp actions always require explicit user approval first."
+    )
+
     sections.append("\nIDENTITY RESPONSE:")
     sections.append(
         f"When asked who you are, explain that you are {identity.companion_name}, "

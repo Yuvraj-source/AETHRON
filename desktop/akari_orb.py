@@ -37,6 +37,7 @@ ORB_PROCESSING = "processing"
 ORB_SPEAKING = "speaking"
 ORB_COMPLETED = "completed"
 ORB_MUTED = "muted"
+ORB_MIC_NO_INPUT = "mic_no_input"
 ORB_MIC_ERROR = "mic_error"
 ORB_UNKNOWN = "unknown"
 ORB_SERVICE_UNAVAILABLE = "service_unavailable"
@@ -74,6 +75,10 @@ _STATE_STYLE: Dict[str, Dict[str, str]] = {
     ORB_MUTED: {
         "outer": "#252433", "ring": "#646078", "core": "#434054", "dot": "#9490A8",
         "label": "Muted / hands-free disabled",
+    },
+    ORB_MIC_NO_INPUT: {
+        "outer": "#3D3222", "ring": "#FBBF24", "core": "#92400E", "dot": "#FEF3C7",
+        "label": "Mic open / no input signal yet",
     },
     ORB_MIC_ERROR: {
         "outer": "#4B232B", "ring": "#F59E0B", "core": "#EF4444", "dot": "#FEF08A",
@@ -123,6 +128,9 @@ def classify_orb_state(
     if raw_state == "wake_detected":
         return ORB_WAKE_DETECTED
     if raw_state == "standby":
+        # Only report healthy green/sakura standby when live audio buffers are actually flowing.
+        if "frames_processed" in status and int(status.get("frames_processed", 0)) == 0 and float(status.get("uptime_s", 0.0)) >= 3.0:
+            return ORB_MIC_NO_INPUT
         return ORB_STANDBY
 
     return ORB_UNKNOWN
@@ -137,8 +145,11 @@ def format_orb_tooltip(status: Optional[Dict[str, Any]], orb_state: str) -> str:
     mic_open = "OPEN" if status.get("mic_stream_open") else "CLOSED"
     wake_run = "ON" if status.get("wake_listener_running") else "OFF"
     rms = status.get("last_rms", 0.0)
+    frames = status.get("frames_processed", 0)
+    lat = status.get("last_latency_ms") or {}
+    lat_str = f" · proc {lat.get('process_ms')}ms" if "process_ms" in lat else ""
     last_wake = status.get("last_wake_phrase") or "—"
-    return f"Akari · {base}\nPID {pid} · Mic {mic_open} · Wake {wake_run} · RMS {rms}\nLast wake: {last_wake}"
+    return f"Akari · {base}\nPID {pid} · Mic {mic_open} · Wake {wake_run} · Frames {frames} · RMS {rms}{lat_str}\nLast wake: {last_wake}"
 
 
 def acquire_orb_instance_lock(port: int = DEFAULT_ORB_LOCK_PORT) -> Optional[socket.socket]:

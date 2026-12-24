@@ -101,6 +101,8 @@ class VoiceCompanionService:
         self._last_wake_at: str = ""
         self._last_wake_phrase: str = ""
         self._last_rms: float = 0.0
+        self._frames_processed: int = 0
+        self._last_latency_ms: Dict[str, float] = {}
         self._mic_device: str = ""
         self._output_device: str = ""
         self._tts_backend: str = ""
@@ -178,6 +180,8 @@ class VoiceCompanionService:
                 "last_wake_at": self._last_wake_at,
                 "last_wake_phrase": self._last_wake_phrase,
                 "last_rms": round(self._last_rms, 5),
+                "frames_processed": self._frames_processed,
+                "last_latency_ms": dict(self._last_latency_ms),
                 "mic_device": self._mic_device,
                 "output_device": self._output_device,
                 "stt_ready": self._stt_ready,
@@ -505,6 +509,7 @@ class VoiceCompanionService:
                                 rms_val = (mean_sq ** 0.5) / 32768.0
                                 with self._lock:
                                     self._last_rms = rms_val
+                                    self._frames_processed += 1
                         except Exception:
                             pass
 
@@ -548,8 +553,11 @@ class VoiceCompanionService:
                             and empty_turns < self.max_empty_turns
                             and (time.monotonic() - last_activity) < self.idle_timeout_s
                         ):
+                            t_turn_start = time.monotonic()
                             self._set_state(STATE_LISTENING, "Listening for command...")
+                            t_stt0 = time.monotonic()
                             transcript = self._capture_command_from_queue(audio_q)
+                            stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
                             if self._shutdown.is_set() or not self._mic_enabled.is_set():
                                 break
                             if not transcript:
@@ -567,18 +575,37 @@ class VoiceCompanionService:
                                 break
 
                             self._set_state(STATE_PROCESSING, f"Processing: {transcript}")
+                            t_proc0 = time.monotonic()
                             try:
                                 reply = str(self._get_orchestrator().process(transcript) or "").strip()
                             except Exception as exc:
                                 reply = f"I encountered an error: {exc}"
                                 self._set_state(STATE_ERROR, reply)
+                            proc_ms = round((time.monotonic() - t_proc0) * 1000.0, 1)
                             if not reply:
                                 reply = "I didn't have a response for that, Master Yuvi."
                             with self._lock:
                                 self._last_reply = reply
 
                             self._set_state(STATE_SPEAKING, "Speaking response.")
+                            t_tts0 = time.monotonic()
                             self._tts_speak(reply)
+                            tts_ms = round((time.monotonic() - t_tts0) * 1000.0, 1)
+                            total_ms = round((time.monotonic() - t_turn_start) * 1000.0, 1)
+                            with self._lock:
+                                self._last_latency_ms = {
+                                    "stt_ms": stt_ms,
+                                    "process_ms": proc_ms,
+                                    "tts_ms": tts_ms,
+                                    "total_ms": total_ms,
+                                }
+                            try:
+                                print(
+                                    f"[Latency] stt={stt_ms}ms process={proc_ms}ms tts={tts_ms}ms total={total_ms}ms",
+                                    flush=True,
+                                )
+                            except Exception:
+                                pass
                             # Drain speaker echo captured while TTS was playing.
                             while not audio_q.empty():
                                 try:

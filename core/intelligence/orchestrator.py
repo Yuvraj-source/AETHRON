@@ -524,8 +524,22 @@ class AethronOrchestrator:
                 self._record_interaction(user_message, resp)
                 return resp
 
+        # Strip optional leading wake/address/politeness prefixes so voice & typed
+        # commands like "Akari, please open Chrome and play..." always route consistently.
+        low_clean = user_message.strip()
+        for _ in range(3):
+            stripped = re.sub(
+                r"^(?:(?:hey|hi|hello)\s+)?(?:akari|akira|aethron)[,!.\s]+|"
+                r"^(?:please|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+",
+                "",
+                low_clean,
+                flags=re.IGNORECASE,
+            ).strip()
+            if stripped == low_clean:
+                break
+            low_clean = stripped
+
         # Explicit local clock query (always answered accurately without LLM guessing).
-        low_clean = re.sub(r"^(?:hey|hi|hello)\s+(?:akari|aethron)[,! ]+", "", user_message.strip(), flags=re.IGNORECASE).strip()
         if re.fullmatch(r"what(?:'s|\s+is)\s+the\s+time\??|what\s+time\s+is\s+it\??|tell\s+me\s+the\s+time\.?", low_clean, re.IGNORECASE):
             from datetime import datetime as _dt
             now_str = _dt.now().strftime("%I:%M %p").lstrip("0")
@@ -546,7 +560,11 @@ class AethronOrchestrator:
             return response
 
         # Direct user-directed browser/app execution (honest status reporting, never LLM roleplay!).
-        if re.match(r"^(?:open|launch|go\s+to|search\s+youtube|play\s+on\s+youtube|search\s+(?:the\s+web|google|browser))\b", low_clean, re.IGNORECASE):
+        if re.match(
+            r"^(?:open|launch|go\s+to|play|search\s+(?:youtube|the\s+web|google|browser|for)|calculate|compute)\b",
+            low_clean,
+            re.IGNORECASE,
+        ):
             direct_resp = self._try_direct_user_action(low_clean)
             if direct_resp is not None:
                 self._record_interaction(user_message, direct_resp)
