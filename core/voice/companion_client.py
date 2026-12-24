@@ -96,9 +96,9 @@ class CompanionClient:
         exe = str(pyw) if pyw.is_file() else sys.executable
         creationflags = 0
         if sys.platform == "win32":
+            # Avoid combining DETACHED_PROCESS with CREATE_NO_WINDOW (conflicting Win32 flags).
             creationflags = (
-                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             )
         try:

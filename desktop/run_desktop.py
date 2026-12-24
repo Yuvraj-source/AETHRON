@@ -26,7 +26,7 @@ def main() -> None:
         from desktop.settings import load_settings
         settings = load_settings()
         if settings.mic_enabled:
-            CompanionClient().spawn_service(wait_seconds=2.5)
+            CompanionClient().spawn_service(wait_seconds=5.0)
     except Exception:
         pass
     controller = DesktopController(auto_start_wake=True)

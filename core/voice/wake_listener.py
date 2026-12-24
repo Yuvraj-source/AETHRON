@@ -35,18 +35,11 @@ WAKE_ALIASES = (
     "hey curry",
     "hey corey",
     "hey kari",
-    "a carrie",
-    "a carry",
-    "a curry",
-    "a corey",
 )
-# Single-word aliases matched ONLY when the utterance is standalone (no other words).
+# Standalone single-word wake phrases ONLY (never activate on generic words like 'curry').
 SINGLE_WAKE_ALIASES = (
     "akira",
     "akari",
-    "curry",
-    "carrie",
-    "corey",
 )
 MIN_CONFIDENCE = 0.50
 

@@ -148,7 +148,10 @@ class VoiceCompanionService:
                 "state": state,
                 "detail": self._detail,
             })
-        print(f"[Companion:{state}] {self._detail}")
+        try:
+            print(f"[Companion:{state}] {self._detail}", flush=True)
+        except Exception:
+            pass
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
@@ -806,8 +809,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if ok else 1
 
     svc = VoiceCompanionService(port=args.port)
+    # Under pythonw.exe on Windows, stdout/stderr may be None; redirect to UTF-8 log safely.
+    import sys as _sys
+    from pathlib import Path as _Path
+    log_path = _Path(__file__).resolve().parents[2] / "data" / "companion_service.log"
+    if _sys.stdout is None or _sys.stderr is None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+            if _sys.stdout is None:
+                _sys.stdout = log_fh
+            if _sys.stderr is None:
+                _sys.stderr = log_fh
+        except OSError:
+            pass
     if not svc.start(block=True):
-        print(f"AETHRON Akari Voice Companion is already running on 127.0.0.1:{args.port}.")
+        try:
+            print(f"AETHRON Akari Voice Companion is already running on 127.0.0.1:{args.port}.", flush=True)
+        except Exception:
+            pass
         return 0
     return 0
 

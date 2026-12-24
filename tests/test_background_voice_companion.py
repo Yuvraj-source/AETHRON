@@ -159,6 +159,14 @@ class TestBackgroundVoiceCompanionService(unittest.TestCase):
             self.assertFalse(loaded.keep_voice_service_running)
             self.assertFalse(loaded.mic_enabled)
 
+    def test_wake_phrase_rejects_bare_a_curry_and_generic_speech(self) -> None:
+        from core.voice.wake_listener import matches_wake_phrase
+
+        for positive in ("hey akari", "hey akira", "akari", "akira", "hey a corey", "hey a curry"):
+            self.assertTrue(matches_wake_phrase(positive), f"Should wake on {positive!r}")
+        for negative in ("a curry", "curry", "carrie", "corey", "i want a curry", "hello world", "[unk]"):
+            self.assertFalse(matches_wake_phrase(negative), f"Must NOT wake on {negative!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
