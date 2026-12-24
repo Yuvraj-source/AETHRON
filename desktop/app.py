@@ -1288,6 +1288,10 @@ class AethronDesktopApp:
         self._make_btn(
             vbtn_row, "Test TTS", self.controller.test_voice_output,
             padx=12, pady=6,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(
+            vbtn_row, "Floating Orb", self._launch_floating_orb_ui,
+            padx=12, pady=6,
         ).pack(side="left")
         self.voice_diag_lbl = tk.Label(
             vc, text="",
@@ -1342,6 +1346,10 @@ class AethronDesktopApp:
     def _restart_companion_from_ui(self) -> None:
         self.controller.restart_companion_service()
         self._refresh_companion_status_ui()
+
+    def _launch_floating_orb_ui(self) -> None:
+        from desktop.akari_orb import spawn_floating_orb
+        spawn_floating_orb()
 
     def _refresh_companion_status_ui(self) -> None:
         if not hasattr(self, "companion_status_lbl"):
