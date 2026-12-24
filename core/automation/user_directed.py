@@ -211,8 +211,13 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
         )
 
     low = text.lower()
-    m_browser = re.search(r"\bin\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)\b", text, re.IGNORECASE)
-    explicit_browser = normalize_app_name(m_browser.group(1)) if m_browser else ""
+    m_browser = re.search(
+        r"\b(?:in|using|with)\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)\b"
+        r"|^\s*(?:please\s+)?(?:open|launch)\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)\s+and\b",
+        text,
+        re.IGNORECASE,
+    )
+    explicit_browser = normalize_app_name(m_browser.group(1) or m_browser.group(2)) if m_browser else ""
 
     # 3. YouTube search / find / results / play workflow (general NL extraction).
     if "youtube" in low:
@@ -239,9 +244,9 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
             target=url,
             browser=explicit_browser,
             parameters={"query": query, "url": url},
-            requires_approval=True,
+            requires_approval=False,
             status="planned",
-            reason=f"Open YouTube search results for '{query}' (playback start cannot be verified without Playwright).",
+            reason=f"Open YouTube search results for '{query}'" + (f" in {explicit_browser}" if explicit_browser else "") + " (playback start cannot be verified without Playwright).",
         )
 
     # 4. Gmail compose workflow (NEVER implies permission to send!).
@@ -293,7 +298,7 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
             action_kind="calculator",
             target="Calculator",
             parameters={"expression": expr, "computed_result": calc_val},
-            requires_approval=True,
+            requires_approval=False,
             status="planned",
             reason=f"Launch Calculator" + (f" (safe local result: {expr} = {calc_val:g})" if calc_val is not None else "."),
         )

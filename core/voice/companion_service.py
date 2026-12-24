@@ -91,6 +91,8 @@ class VoiceCompanionService:
             self._mic_enabled.set()
 
         self._state: str = STATE_STOPPED
+        self._state_updated_at: str = ""
+        self._telemetry_seq: int = 0
         self._detail: str = "Service initialized"
         self._last_transcript: str = ""
         self._last_reply: str = ""
@@ -139,14 +141,18 @@ class VoiceCompanionService:
 
     def _set_state(self, state: str, detail: str = "") -> None:
         with self._lock:
+            now_str = datetime.now().strftime("%H:%M:%S")
             self._state = state
+            self._state_updated_at = now_str
+            self._telemetry_seq += 1
             self._detail = detail or state
             if state == STATE_ERROR and detail:
                 self._last_error = detail
             self._events.append({
-                "time": datetime.now().strftime("%H:%M:%S"),
+                "time": now_str,
                 "state": state,
                 "detail": self._detail,
+                "seq": self._telemetry_seq,
             })
         try:
             print(f"[Companion:{state}] {self._detail}", flush=True)
@@ -161,6 +167,8 @@ class VoiceCompanionService:
                 "host": self.host,
                 "port": self.port,
                 "state": self._state,
+                "state_updated_at": self._state_updated_at,
+                "telemetry_seq": self._telemetry_seq,
                 "detail": self._detail,
                 "mic_enabled": self._mic_enabled.is_set(),
                 "mic_stream_open": self._mic_stream_open,

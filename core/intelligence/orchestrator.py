@@ -505,6 +505,25 @@ class AethronOrchestrator:
             )
             return response
 
+        # Handle single-use explicit WhatsApp approval response (never blanket approval).
+        pending_wa = getattr(self, "_pending_whatsapp_command", None)
+        if pending_wa:
+            low_wa = user_message.lower().strip(" .!?")
+            if low_wa in ("no", "deny", "cancel", "nope", "stop", "don't", "do not"):
+                self._pending_whatsapp_command = None
+                resp = "[blocked_policy] WhatsApp action cancelled per your decision. Nothing was executed."
+                self._record_interaction(user_message, resp)
+                return resp
+            if low_wa in ("yes", "approve", "i approve", "yes approve", "go ahead", "confirm"):
+                self._pending_whatsapp_command = None
+                resp = (
+                    f"[blocked_policy] Approval noted for '{pending_wa}', Master Yuvi, "
+                    "but automated WhatsApp interaction remains disabled by hard safety exclusion. "
+                    "No WhatsApp content was read or sent. Please complete it manually in WhatsApp."
+                )
+                self._record_interaction(user_message, resp)
+                return resp
+
         # Explicit local clock query (always answered accurately without LLM guessing).
         low_clean = re.sub(r"^(?:hey|hi|hello)\s+(?:akari|aethron)[,! ]+", "", user_message.strip(), flags=re.IGNORECASE).strip()
         if re.fullmatch(r"what(?:'s|\s+is)\s+the\s+time\??|what\s+time\s+is\s+it\??|tell\s+me\s+the\s+time\.?", low_clean, re.IGNORECASE):
@@ -1587,12 +1606,16 @@ class AethronOrchestrator:
         from core.automation.windows_apps import launch_windows_app, open_url_in_default_browser
 
         if is_whatsapp_target(command):
+            self._pending_whatsapp_command = command
             self._record_trace(
-                path="direct_action", intent="automation", strategy="policy_block",
-                provider="none", model="", status="blocked_policy", verified=False,
-                evidence_kind="whatsapp_exclusion",
+                path="direct_action", intent="automation", strategy="whatsapp_approval_gate",
+                provider="none", model="", status="awaiting_approval", verified=False,
+                evidence_kind="whatsapp_approval_gate",
             )
-            return "[blocked_policy] WhatsApp is strictly excluded from AETHRON automation. Please use WhatsApp manually."
+            return (
+                "[awaiting_approval] Master Yuvi, this action requires your approval "
+                "because it involves WhatsApp. Do you approve?"
+            )
 
         low = command.strip().lower().rstrip(".!?")
         # Direct YouTube homepage open ("open youtube" / "go to youtube")

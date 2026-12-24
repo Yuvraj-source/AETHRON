@@ -64,8 +64,11 @@ class TestPhase1017RuntimeRecovery(unittest.TestCase):
             mock_provider.chat.assert_not_called()
 
         blocked = orch.process("Open WhatsApp")
-        self.assertIn("[blocked_policy]", blocked)
-        self.assertIn("whatsapp", blocked.lower())
+        self.assertIn("[awaiting_approval]", blocked)
+        self.assertIn("Master Yuvi, this action requires your approval because it involves WhatsApp. Do you approve?", blocked)
+        cancelled = orch.process("no")
+        self.assertIn("[blocked_policy]", cancelled)
+        self.assertIn("Nothing was executed", cancelled)
 
         time_reply = orch.process("What time is it?")
         self.assertIn("Master Yuvi", time_reply)

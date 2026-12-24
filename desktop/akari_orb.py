@@ -35,8 +35,10 @@ ORB_WAKE_DETECTED = "wake_detected"
 ORB_LISTENING = "listening"
 ORB_PROCESSING = "processing"
 ORB_SPEAKING = "speaking"
+ORB_COMPLETED = "completed"
 ORB_MUTED = "muted"
 ORB_MIC_ERROR = "mic_error"
+ORB_UNKNOWN = "unknown"
 ORB_SERVICE_UNAVAILABLE = "service_unavailable"
 
 # Japanese Akari / Sakura palette per orb state
@@ -60,6 +62,14 @@ _STATE_STYLE: Dict[str, Dict[str, str]] = {
     ORB_SPEAKING: {
         "outer": "#5A2F49", "ring": "#F9A8D4", "core": "#E3B36B", "dot": "#FFF7ED",
         "label": "Speaking response…",
+    },
+    ORB_COMPLETED: {
+        "outer": "#23453A", "ring": "#6EE7B7", "core": "#34D399", "dot": "#ECFDF5",
+        "label": "Command completed",
+    },
+    ORB_UNKNOWN: {
+        "outer": "#2B2638", "ring": "#9CA3AF", "core": "#4B5563", "dot": "#FCD34D",
+        "label": "Voice state unknown / stale telemetry",
     },
     ORB_MUTED: {
         "outer": "#252433", "ring": "#646078", "core": "#434054", "dot": "#9490A8",
@@ -104,6 +114,8 @@ def classify_orb_state(
 
     if raw_state == "speaking":
         return ORB_SPEAKING
+    if raw_state == "completed":
+        return ORB_COMPLETED
     if raw_state in ("processing", "executing"):
         return ORB_PROCESSING
     if raw_state == "listening":
@@ -113,7 +125,7 @@ def classify_orb_state(
     if raw_state == "standby":
         return ORB_STANDBY
 
-    return ORB_SERVICE_UNAVAILABLE
+    return ORB_UNKNOWN
 
 
 def format_orb_tooltip(status: Optional[Dict[str, Any]], orb_state: str) -> str:
