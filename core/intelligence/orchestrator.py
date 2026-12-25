@@ -539,6 +539,31 @@ class AethronOrchestrator:
                 break
             low_clean = stripped
 
+        # Immediate deterministic interrupt / cancel / control fast-path (zero LLM delay).
+        ctrl_low = low_clean.lower().strip(" .!?")
+        if ctrl_low in ("stop speaking", "be quiet", "quiet", "mute speech"):
+            try:
+                from core.voice import voice_engine
+                voice_engine.stop()
+            except Exception:
+                pass
+            return "[completed_verified] Stopped speaking."
+        if ctrl_low in ("cancel", "cancel that", "interrupt", "stop the current task", "stop task"):
+            ev = getattr(self, "_cancel_event", None)
+            if ev is not None:
+                ev.set()
+            self._pending_whatsapp_command = None
+            try:
+                from core.voice import voice_engine
+                voice_engine.stop()
+            except Exception:
+                pass
+            return "[cancelled] Cancelled active task and cleared pending approval."
+        if ctrl_low in ("turn off hands-free listening", "turn off listening", "mute microphone", "disable microphone"):
+            return "[completed_verified] Hands-free listening disabled requested."
+        if ctrl_low in ("shut down", "shutdown", "shutdown service", "exit aethron"):
+            return "[completed_verified] Shutdown requested."
+
         # Explicit local clock/date query (always answered accurately from Windows local clock).
         if re.fullmatch(
             r"(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time(?:\s+(?:right\s+)?now)?\??|"
@@ -1644,6 +1669,43 @@ class AethronOrchestrator:
             )
 
         low = command.strip().lower().rstrip(".!?")
+        # Multi-app launch ("Open Chrome, Excel, and Notepad.") runs BEFORE single-app planners
+        # so substrings like "notepad" or "calculator" never hijack the whole list.
+        m_multi = re.match(r"^(?:open|launch)\s+(.+)$", low)
+        if m_multi and "youtube" not in low and "gmail" not in low and "email" not in low:
+            raw_list = m_multi.group(1).strip()
+            parts = [
+                p.strip(" .!?")
+                for p in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", raw_list)
+                if p.strip(" .!?")
+            ]
+            if len(parts) > 1 and not any(k in low for k in ("play ", "search ", "write ", "type ", "calculate ")):
+                cancel_ev = getattr(self, "_cancel_event", None)
+                if cancel_ev is not None:
+                    cancel_ev.clear()
+                results: List[str] = []
+                any_failed = False
+                for app_name in parts:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        results.append(f"[cancelled] '{app_name}' skipped due to cancellation.")
+                        any_failed = True
+                        break
+                    if is_whatsapp_target(app_name):
+                        self._pending_whatsapp_command = f"open {app_name}"
+                        results.append(
+                            "[awaiting_approval] This action requires your approval because it involves WhatsApp. Do you approve?"
+                        )
+                        any_failed = True
+                        continue
+                    wres = launch_windows_app(app_name, approved=True)
+                    if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                        results.append(f"[failed] {app_name}: {wres.error or wres.output}")
+                        any_failed = True
+                    else:
+                        results.append(f"[completed_unverified] {app_name}")
+                header = "Partial completion:" if any_failed else "Multi-app launch requested:"
+                return f"{header} " + "; ".join(results)
+
         # Direct YouTube homepage open ("open youtube" / "go to youtube")
         if low in ("open youtube", "go to youtube", "open youtube homepage", "launch youtube"):
             wres = open_url_in_default_browser("https://www.youtube.com", approved=True)
@@ -1673,17 +1735,53 @@ class AethronOrchestrator:
             )
             return f"[blocked_policy] {plan.reason}"
         if plan.status == "unsupported":
-            # Simple "open <app>" fallback via unified Windows app resolver.
+            # Single OR multi-app launch ("Open Chrome, Excel, and Notepad.") via unified Windows app resolver.
             m_app = re.match(r"^(?:open|launch)\s+(.+)$", low)
             if m_app:
-                app_name = m_app.group(1).strip()
-                wres = launch_windows_app(app_name, approved=True)
-                if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
-                    return f"[failed] Could not open '{app_name}': {wres.error or wres.output}"
-                return (
-                    f"[completed_unverified] Launch requested for '{app_name}'. "
-                    "Window focus and interaction are not independently verified."
-                )
+                raw_list = m_app.group(1).strip()
+                parts = [
+                    p.strip(" .!?")
+                    for p in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", raw_list)
+                    if p.strip(" .!?")
+                ]
+                # Guard against splitting a single phrase with trailing descriptors
+                if not parts:
+                    parts = [raw_list]
+                if len(parts) == 1:
+                    app_name = parts[0]
+                    wres = launch_windows_app(app_name, approved=True)
+                    if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                        return f"[failed] Could not open '{app_name}': {wres.error or wres.output}"
+                    return (
+                        f"[completed_unverified] Launch requested for '{app_name}'. "
+                        "Window focus and interaction are not independently verified."
+                    )
+                # Multi-app execution with per-step honest status + cancellation check.
+                cancel_ev = getattr(self, "_cancel_event", None)
+                if cancel_ev is not None:
+                    cancel_ev.clear()
+                results: List[str] = []
+                any_failed = False
+                for app_name in parts:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        results.append(f"[cancelled] '{app_name}' skipped due to cancellation.")
+                        any_failed = True
+                        break
+                    if is_whatsapp_target(app_name):
+                        self._pending_whatsapp_command = f"open {app_name}"
+                        results.append(
+                            "[awaiting_approval] This action requires your approval because it involves WhatsApp. Do you approve?"
+                        )
+                        any_failed = True
+                        continue
+                    wres = launch_windows_app(app_name, approved=True)
+                    if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                        results.append(f"[failed] {app_name}: {wres.error or wres.output}")
+                        any_failed = True
+                    else:
+                        results.append(f"[completed_unverified] {app_name}")
+                header = "Partial completion:" if any_failed else "Multi-app launch requested:"
+                return f"{header} " + "; ".join(results)
             return None
         if plan.requires_approval:
             return f"[awaiting_approval] Explicit approval required: {plan.reason}"

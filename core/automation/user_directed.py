@@ -312,7 +312,7 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
             action_kind="notepad_note",
             target="Notepad",
             parameters={"note": note_text},
-            requires_approval=True,
+            requires_approval=False,
             status="planned",
             reason="Launch Notepad (automatic keystroke entry requires GUI automation library, not currently installed).",
         )

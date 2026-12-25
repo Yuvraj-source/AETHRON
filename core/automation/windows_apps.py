@@ -597,7 +597,24 @@ def resolve_windows_application(
             return AppResolution(raw, kind="blocked", availability_status="blocked_shell", found=False, reason="Unrestricted shell launch is blocked.")
         return AppResolution(raw, found, process_names=[pname], kind="win32", availability_status="available_usable", found=True, reason="Resolved via PATH.", matched_by="path")
 
-    return AppResolution(raw, kind="unknown", availability_status="not_installed", found=False, reason=f"Application '{raw}' is not recognized or installed (checked Registry App Paths and PATH).")
+    # 6. Common per-user Windows install paths (e.g. VS Code under %LOCALAPPDATA%\Programs).
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        user_candidates = (
+            (("vscode", "vs code", "visual studio code", "code"), "Microsoft VS Code", "Code.exe"),
+        )
+        for keys, folder, exe_name in user_candidates:
+            if compact in {_compact_key(k) for k in keys}:
+                exe_path = Path(local_app) / "Programs" / folder / exe_name
+                if exe_path.is_file():
+                    return AppResolution(
+                        raw, str(exe_path), process_names=[exe_name],
+                        kind="win32", availability_status="available_usable",
+                        found=True, reason="Resolved via per-user Programs directory.",
+                        canonical_name=folder, matched_by="localappdata_programs",
+                    )
+
+    return AppResolution(raw, kind="unknown", availability_status="not_installed", found=False, reason=f"Application '{raw}' is not recognized or installed (checked Registry App Paths, PATH, and LocalAppData).")
 
 
 def is_process_running(process_names: Sequence[str]) -> Tuple[bool, List[str]]:

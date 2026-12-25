@@ -569,6 +569,18 @@ class VoiceCompanionService:
                             with self._lock:
                                 self._last_transcript = transcript
                             low_t = transcript.lower().strip(" .!?")
+                            if low_t in ("shut down", "shutdown", "shutdown service", "exit aethron"):
+                                self._tts_stop()
+                                self._tts_speak("Shutting down the voice service.")
+                                threading.Thread(target=self.stop, daemon=True).start()
+                                break
+                            if low_t in ("turn off hands-free listening", "turn off listening", "mute microphone", "disable microphone"):
+                                self._tts_stop()
+                                self.set_mic_enabled(False)
+                                break
+                            if low_t in ("stop speaking", "be quiet"):
+                                self._tts_stop()
+                                continue
                             if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
                                 self._set_state(STATE_SPEAKING, "Closing active voice session.")
                                 self._tts_speak("Standing by.")
