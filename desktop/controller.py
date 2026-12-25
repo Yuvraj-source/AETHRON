@@ -433,31 +433,35 @@ class DesktopController:
         def _work() -> None:
             self._busy_chat = True
             self._set_state(STATE_THINKING, "Thinking…")
+            errored = False
+            reply = ""
             try:
                 response = self.orchestrator.process(message)
+                reply = (response or "").strip() or (
+                    "I couldn't formulate a response. Please try again."
+                )
+                self._emit(
+                    "message",
+                    role="assistant",
+                    text=reply,
+                    time=_timestamp(),
+                )
             except Exception as exc:
-                response = f"I encountered an error processing your request: {exc}"
+                errored = True
+                reply = f"I encountered an error processing your request: {exc}"
                 self._set_state(STATE_ERROR, "Error")
                 self._emit(
                     "message",
                     role="assistant",
-                    text=response,
+                    text=reply,
                     time=_timestamp(),
                     is_error=True,
                 )
+            finally:
+                # Guarantee Thinking state ALWAYS terminates even on unexpected failures.
                 self._busy_chat = False
-                return
-
-            reply = (response or "").strip() or (
-                "I couldn't formulate a response. Please try again."
-            )
-            self._emit(
-                "message",
-                role="assistant",
-                text=reply,
-                time=_timestamp(),
-            )
-            self._busy_chat = False
+                if errored:
+                    return
 
             # Refresh mission view automatically after chat turns that may have
             # planned, started, paused, approved, or cancelled a mission.
@@ -468,7 +472,7 @@ class DesktopController:
             lower = reply.lower()
             if lower.startswith("i cannot connect to my intelligence engine"):
                 self._set_state(STATE_UNAVAILABLE, "Provider unavailable")
-            elif "waiting_for_approval" in lower:
+            elif "waiting_for_approval" in lower or "awaiting_approval" in lower:
                 self._set_state(STATE_WAITING_APPROVAL, "Waiting for approval")
             else:
                 self._set_state(STATE_READY, "Ready")
