@@ -540,15 +540,16 @@ class AethronOrchestrator:
             low_clean = stripped
 
         # Immediate deterministic interrupt / cancel / control fast-path (zero LLM delay).
-        ctrl_low = low_clean.lower().strip(" .!?")
-        if ctrl_low in ("stop speaking", "be quiet", "quiet", "mute speech"):
+        from core.voice.companion_service import classify_control_command
+        ctrl_kind = classify_control_command(user_message)
+        if ctrl_kind == "stop_speaking":
             try:
                 from core.voice import voice_engine
                 voice_engine.stop()
             except Exception:
                 pass
             return "[completed_verified] Stopped speaking."
-        if ctrl_low in ("cancel", "cancel that", "interrupt", "stop the current task", "stop task"):
+        if ctrl_kind == "cancel":
             ev = getattr(self, "_cancel_event", None)
             if ev is not None:
                 ev.set()
@@ -559,9 +560,14 @@ class AethronOrchestrator:
             except Exception:
                 pass
             return "[cancelled] Cancelled active task and cleared pending approval."
-        if ctrl_low in ("turn off hands-free listening", "turn off listening", "mute microphone", "disable microphone"):
+        if ctrl_kind == "mute":
             return "[completed_verified] Hands-free listening disabled requested."
-        if ctrl_low in ("shut down", "shutdown", "shutdown service", "exit aethron"):
+        if ctrl_kind == "shutdown":
+            try:
+                from core.voice import voice_engine
+                voice_engine.stop()
+            except Exception:
+                pass
             return "[completed_verified] Shutdown requested."
 
         # Explicit local clock/date query (always answered accurately from Windows local clock).

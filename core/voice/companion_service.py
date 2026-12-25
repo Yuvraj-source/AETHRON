@@ -21,6 +21,7 @@ from collections import deque
 from datetime import datetime
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -51,6 +52,61 @@ EXIT_SESSION_PHRASES = (
     "end session",
     "sleep mode",
 )
+
+_CTRL_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|hi|hello)\s+)?(?:akari|akira|aethron)[,!.\s]+|"
+    r"^(?:please|can\s+you|could\s+you|just)\s+",
+    re.IGNORECASE,
+)
+
+
+def classify_control_command(text: str) -> Optional[str]:
+    """Deterministically classify urgent voice/text control commands BEFORE any LLM call.
+
+    Returns one of: ``'shutdown'``, ``'mute'``, ``'stop_speaking'``, ``'cancel'``, or ``None``.
+    """
+    raw = (text or "").strip().lower()
+    if not raw:
+        return None
+    cleaned = raw
+    for _ in range(3):
+        stripped = _CTRL_PREFIX_RE.sub("", cleaned).strip(" ,.!?;:")
+        if stripped == cleaned:
+            break
+        cleaned = stripped
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return None
+
+    # Handle explicit shutdown/exit phrases + confirmed Whisper homophones of "shut down" with wake word.
+    if cleaned in (
+        "shut down", "shutdown", "shutdown service", "shut down service",
+        "shut down now", "shutdown now", "exit akari", "exit akira",
+        "exit aethron", "quit akari", "quit aethron", "turn off akari",
+        "turn off aethron", "power off",
+    ) or (("akari" in raw or "akira" in raw) and any(h in raw for h in ("shaddam", "shot down", "shut town", "shut down", "shutdown"))):
+        return "shutdown"
+
+    if cleaned in (
+        "turn off hands-free listening", "turn off hands free listening",
+        "turn off listening", "stop listening", "mute microphone",
+        "disable microphone", "mute mic",
+    ):
+        return "mute"
+
+    if cleaned in (
+        "stop speaking", "stop talking", "be quiet", "quiet",
+        "silence", "hush", "shut up", "mute speech",
+    ):
+        return "stop_speaking"
+
+    if cleaned in (
+        "stop", "stop now", "cancel", "cancel that", "interrupt",
+        "stop the current task", "stop task", "abort", "never mind",
+    ):
+        return "cancel"
+
+    return None
 
 
 class VoiceCompanionService:
@@ -111,6 +167,7 @@ class VoiceCompanionService:
         self._wake_listener_running: bool = False
         self._session_active: bool = False
         self._started_at: float = time.time()
+        self._speech_gen: int = 0
         self._events: Deque[Dict[str, Any]] = deque(maxlen=40)
 
         # Probe real initial device/backend info once (never fake healthy status).
@@ -257,6 +314,25 @@ class VoiceCompanionService:
             self._set_state(STATE_ERROR, f"TTS error: {exc}")
             return False
 
+    def _cancel_speech_and_bump_gen(self) -> int:
+        with self._lock:
+            self._speech_gen += 1
+            gen = self._speech_gen
+        self._tts_stop()
+        return gen
+
+    def _current_speech_gen(self) -> int:
+        with self._lock:
+            return self._speech_gen
+
+    def _speak_if_current(self, text: str, gen: int) -> bool:
+        """Speak ONLY if no newer cancel/interrupt/shutdown bumped ``_speech_gen``."""
+        if self._shutdown.is_set() or not self._mic_enabled.is_set():
+            return False
+        if self._current_speech_gen() != gen:
+            return False
+        return self._tts_speak(text)
+
     def _tts_stop(self) -> None:
         if self._tts_stop_fn is not None:
             self._tts_stop_fn()
@@ -313,7 +389,17 @@ class VoiceCompanionService:
                 self._last_transcript = text
                 self._last_reply = reply
             return {"ok": True, "reply": reply, "status": self.status()}
+        if cmd == "stop_speaking":
+            self._cancel_speech_and_bump_gen()
+            return {"ok": True, "status": self.status()}
+        if cmd == "cancel":
+            self._cancel_speech_and_bump_gen()
+            with self._lock:
+                self._session_active = False
+            self._set_state(STATE_STANDBY, "Cancelled active speech/task via IPC.")
+            return {"ok": True, "status": self.status()}
         if cmd == "shutdown":
+            self._cancel_speech_and_bump_gen()
             self._set_state(STATE_STOPPED, "Shutdown requested via IPC.")
             threading.Thread(target=self.stop, daemon=True).start()
             return {"ok": True, "shutting_down": True}
@@ -569,23 +655,29 @@ class VoiceCompanionService:
                             with self._lock:
                                 self._last_transcript = transcript
                             low_t = transcript.lower().strip(" .!?")
-                            if low_t in ("shut down", "shutdown", "shutdown service", "exit aethron"):
-                                self._tts_stop()
-                                self._tts_speak("Shutting down the voice service.")
+                            ctrl_cmd = classify_control_command(transcript)
+                            if ctrl_cmd == "shutdown":
+                                self._cancel_speech_and_bump_gen()
+                                self._set_state(STATE_STOPPED, "Voice shutdown requested.")
                                 threading.Thread(target=self.stop, daemon=True).start()
                                 break
-                            if low_t in ("turn off hands-free listening", "turn off listening", "mute microphone", "disable microphone"):
-                                self._tts_stop()
+                            if ctrl_cmd == "mute":
+                                self._cancel_speech_and_bump_gen()
                                 self.set_mic_enabled(False)
                                 break
-                            if low_t in ("stop speaking", "be quiet"):
-                                self._tts_stop()
+                            if ctrl_cmd == "stop_speaking":
+                                self._cancel_speech_and_bump_gen()
                                 continue
+                            if ctrl_cmd == "cancel":
+                                self._cancel_speech_and_bump_gen()
+                                self._set_state(STATE_STANDBY, "Active command cancelled by user.")
+                                break
                             if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
                                 self._set_state(STATE_SPEAKING, "Closing active voice session.")
                                 self._tts_speak("Standing by.")
                                 break
 
+                            my_gen = self._current_speech_gen()
                             self._set_state(STATE_PROCESSING, f"Processing: {transcript}")
                             t_proc0 = time.monotonic()
                             try:
@@ -594,6 +686,9 @@ class VoiceCompanionService:
                                 reply = f"I encountered an error: {exc}"
                                 self._set_state(STATE_ERROR, reply)
                             proc_ms = round((time.monotonic() - t_proc0) * 1000.0, 1)
+                            if self._shutdown.is_set() or self._current_speech_gen() != my_gen:
+                                # Superseded by cancel / stop / shutdown while processing!
+                                continue
                             if not reply:
                                 reply = "I didn't have a response for that."
                             with self._lock:
@@ -601,7 +696,7 @@ class VoiceCompanionService:
 
                             self._set_state(STATE_SPEAKING, "Speaking response.")
                             t_tts0 = time.monotonic()
-                            self._tts_speak(reply)
+                            self._speak_if_current(reply, my_gen)
                             tts_ms = round((time.monotonic() - t_tts0) * 1000.0, 1)
                             total_ms = round((time.monotonic() - t_turn_start) * 1000.0, 1)
                             with self._lock:
@@ -769,9 +864,9 @@ class VoiceCompanionService:
 
     def stop(self) -> None:
         self._shutdown.set()
+        self._cancel_speech_and_bump_gen()
         self._wake_stop()
         self._stt_stop()
-        self._tts_stop()
         if self._server_sock is not None:
             try:
                 self._server_sock.close()
