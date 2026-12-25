@@ -316,6 +316,42 @@ class TestCoreRecoveryRegression(unittest.TestCase):
         self.assertTrue(prov.chat.called)
         self.assertIn("video-sharing", r_chat)
 
+    def test_false_success_prevented_and_popen_failure_reported(self) -> None:
+        from core.automation.windows_apps import launch_windows_app, open_url_in_default_browser
+
+        # Unverified speech must explicitly state it cannot confirm success (no confident claim).
+        spoken = format_text_for_speech(
+            "[completed_unverified] Requested the browser to open YouTube (https://www.youtube.com). "
+            "Page load and content are not independently verified."
+        )
+        self.assertNotIn("http", spoken.lower())
+        self.assertIn("cannot confirm", spoken.lower())
+
+        # launch_windows_app must NOT set process_started=True if process check returns False.
+        res_unconf = launch_windows_app(
+            "google chrome",
+            approved=True,
+            launcher=lambda cmd: None,
+            process_checker=lambda names: (False, []),
+        )
+        self.assertEqual(res_unconf.status, "launched_unverified")
+        self.assertFalse(res_unconf.process_started)
+        self.assertFalse(res_unconf.verified)
+
+        # Browser launch exception must return status='failed' with real error.
+        def boom(cmd):
+            raise OSError("Access denied")
+
+        res_fail = open_url_in_default_browser(
+            "https://www.youtube.com",
+            approved=True,
+            browser="google chrome",
+            launcher=boom,
+        )
+        self.assertEqual(res_fail.status, "failed")
+        self.assertFalse(res_fail.verified)
+        self.assertIn("Access denied", res_fail.error)
+
 
 if __name__ == "__main__":
     unittest.main()

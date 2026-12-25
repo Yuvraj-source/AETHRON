@@ -695,7 +695,7 @@ def launch_windows_app(
         )
     return WindowsActionResult(
         action_kind="launch_app", target=res.app_name, status="launched_unverified",
-        process_started=True, window_detected=False, verified=False,
+        process_started=False, window_detected=False, verified=False,
         executable=res.executable,
         output=f"Launch requested for '{res.app_name}' ({res.executable}), but running process was not independently confirmed.",
     )
@@ -740,22 +740,36 @@ def open_url_in_default_browser(
                     error=f"Requested browser '{browser}' could not be resolved: {b_res.reason}{alt_note}",
                 )
             cmd = [b_res.executable, url]
+            proc = None
             try:
                 if launcher is not None:
-                    launcher(cmd)
+                    proc = launcher(cmd)
                 else:
-                    subprocess.Popen(cmd, shell=False, close_fds=True)
+                    proc = subprocess.Popen(cmd, shell=False, close_fds=True)
             except Exception as exc:
                 return WindowsActionResult(
                     action_kind="open_browser", target=url, status="failed",
                     executable=b_res.executable,
                     error=f"Failed to launch '{b_res.app_name}' for {url}: {exc}",
                 )
+            running, matched = (False, [])
+            if launcher is None and hasattr(proc, "poll"):
+                running, matched = is_process_running(b_res.process_names)
+                if not running:
+                    time.sleep(0.5)
+                    running, matched = is_process_running(b_res.process_names)
+            if running:
+                return WindowsActionResult(
+                    action_kind="open_browser", target=url, status="process_started",
+                    process_started=True, window_detected=False, verified=False,
+                    executable=b_res.executable,
+                    output=f"Launched '{b_res.app_name}' ({b_res.executable}) — process confirmed ({', '.join(matched)}) — with URL {url}. Webpage load is NOT independently verified.",
+                )
             return WindowsActionResult(
                 action_kind="open_browser", target=url, status="launched_unverified",
-                process_started=True, window_detected=False, verified=False,
+                process_started=False, window_detected=False, verified=False,
                 executable=b_res.executable,
-                output=f"Launched '{b_res.app_name}' ({b_res.executable}) with URL {url}. Webpage load is NOT independently verified.",
+                output=f"Launch requested for '{b_res.app_name}' ({b_res.executable}) with URL {url}, but running process and webpage load were NOT independently verified.",
             )
     try:
         ok = bool((opener or webbrowser.open)(url))
@@ -958,7 +972,7 @@ def open_local_file_or_folder(
     return WindowsActionResult(
         action_kind="open_file", target=str(chosen), status="launched_unverified",
         process_started=True, verified=False,
-        output=f"Opened '{chosen.name}' from your {folder_key.title()}.",
+        output=f"Requested Windows to open '{chosen.name}' from your {folder_key.title()}, but I cannot confirm the window opened.",
     )
 
 

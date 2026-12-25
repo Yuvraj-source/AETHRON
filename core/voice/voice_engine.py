@@ -356,23 +356,30 @@ def _url_to_spoken_name(url: str) -> str:
 
 
 def format_text_for_speech(text: str) -> str:
-    """Prepare core text for natural TTS playback.
+    """Prepare core text for natural, honest TTS playback.
 
     - Strips structured bracketed execution status tags (e.g. ``[completed_unverified]``).
     - Removes redundant parenthetical URLs and replaces remaining raw HTTP/HTTPS
       URLs with short natural site names so TTS never reads URL punctuation or
       query parameters character-by-character.
-    - Strips internal verification disclaimers from spoken audio while leaving
-      the original UI/action text untouched.
+    - Preserves honesty for unverified actions instead of turning them into
+      confident success claims.
     """
     if not text:
         return ""
+    is_unverified = bool(
+        re.search(r"\[(?:completed_unverified|launched_unverified|draft_ready_unverified)\]", text, re.IGNORECASE)
+    )
     cleaned = _STATUS_TAG_RE.sub("", text)
     cleaned = _PAREN_URL_RE.sub("", cleaned)
     cleaned = _RAW_URL_RE.sub(lambda m: _url_to_spoken_name(m.group(0)), cleaned)
     cleaned = _DISCLAIMER_RE.sub("", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    if is_unverified and cleaned and "cannot confirm" not in cleaned.lower() and "not verified" not in cleaned.lower():
+        if not cleaned.endswith((".", "!", "?")):
+            cleaned += "."
+        cleaned += " I cannot confirm it succeeded."
     return cleaned
 
 
