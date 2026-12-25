@@ -82,10 +82,10 @@ def _extract_youtube_query(text: str) -> str:
     )
     patterns = (
         r"(?:open|launch|go\s+to)\s+(?:the\s+)?youtube\s+(?:search\s+)?results?\s+(?:for|of)\s+(.+)$",
-        r"(?:search|look\s+up|find)\s+(?:on\s+|in\s+)?youtube\s+(?:for\s+)?(.+)$",
-        r"(?:open|launch|go\s+to)\s+youtube(?:\s+in\s+(?:my\s+|the\s+)?(?:firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave))?\s+(?:and\s+)?(?:search(?:\s+for)?|find|play|watch|look\s+up)\s+(.+)$",
-        r"(?:play|watch|find|search(?:\s+for)?|look\s+up)\s+(?:the\s+(?:song|video|music|track)\s+)?(.+?)\s+(?:on|in)\s+youtube$",
-        r"(?:play|watch|find|search(?:\s+for)?)\s+(.+)$",
+        r"(?:search|look\s+up|look\s+for|find)\s+(?:on\s+|in\s+)?youtube\s+(?:for\s+)?(.+)$",
+        r"(?:open|launch|go\s+to)\s+youtube(?:\s+in\s+(?:my\s+|the\s+)?(?:firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave))?\s+(?:and\s+)?(?:search(?:\s+for)?|find|play|watch|look\s+up|look\s+for)\s+(.+)$",
+        r"(?:play|watch|find|search(?:\s+for)?|look\s+up|look\s+for)\s+(?:the\s+(?:song|video|music|track)\s+)?(.+?)\s+(?:on|in)\s+youtube$",
+        r"(?:play|watch|find|search(?:\s+for)?|look\s+for|look\s+up)\s+(.+)$",
     )
     query = ""
     for pat in patterns:

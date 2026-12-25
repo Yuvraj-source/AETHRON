@@ -275,6 +275,47 @@ class TestCoreRecoveryRegression(unittest.TestCase):
             self.assertIsNone(open_local_file_or_folder("microsoft word", base_dirs={"desktop": desk}, opener=opened.append))
             self.assertIsNone(open_local_file_or_folder("google chrome", base_dirs={"desktop": desk}, opener=opened.append))
 
+    def test_exact_live_youtube_and_chrome_voice_commands_execute_without_llm(self) -> None:
+        prov = MagicMock()
+        orch = AethronOrchestrator(provider=prov)
+        ok_res = WindowsActionResult(
+            action_kind="open_browser", target="https://www.youtube.com",
+            status="launched_unverified", process_started=True, verified=False,
+            output="Launched Chrome with URL https://www.youtube.com.",
+        )
+        with patch("core.automation.windows_apps.open_url_in_default_browser", return_value=ok_res) as mock_open, \
+             patch("core.automation.user_directed.open_url_in_default_browser", return_value=ok_res) as mock_ud_open:
+            # 1) Exact live command #1: Chrome + YouTube
+            r1 = orch.process("Hey Akira, open Google Chrome and open YouTube.")
+            self.assertIn("completed_unverified", r1)
+            self.assertIn("YouTube", r1)
+            mock_open.assert_called_with("https://www.youtube.com", approved=True, browser="google chrome")
+
+            # 2) Exact live command #2: conversational "I want to look for ... on YouTube"
+            mock_ud_open.reset_mock()
+            r2 = orch.process("I want to look for natural processing languages on YouTube.")
+            self.assertIn("completed_unverified", r2)
+            self.assertTrue(mock_ud_open.called)
+            called_url = mock_ud_open.call_args[0][0]
+            self.assertIn("youtube.com/results?search_query=natural+processing+languages", called_url)
+
+            # 3) Explicit "Search YouTube for ..."
+            mock_ud_open.reset_mock()
+            r3 = orch.process("Search YouTube for natural language processing.")
+            self.assertIn("completed_unverified", r3)
+            self.assertTrue(mock_ud_open.called)
+            self.assertIn("natural+language+processing", mock_ud_open.call_args[0][0])
+
+            # 4) Never fell through to LLM for any of the 3 action commands!
+            prov.chat.assert_not_called()
+
+        # Normal informational question about YouTube still routes to LLM.
+        prov.is_available.return_value = True
+        prov.chat.return_value = MagicMock(content="YouTube is a video-sharing platform.", model="mock")
+        r_chat = orch.process("What is YouTube?")
+        self.assertTrue(prov.chat.called)
+        self.assertIn("video-sharing", r_chat)
+
 
 if __name__ == "__main__":
     unittest.main()

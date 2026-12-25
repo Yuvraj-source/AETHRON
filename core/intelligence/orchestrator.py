@@ -622,11 +622,17 @@ class AethronOrchestrator:
             return response
 
         # Direct user-directed browser/app/file execution (honest status reporting, never LLM roleplay!).
-        if re.match(
-            r"^(?:open|launch|start|go\s+to|play|search\s+(?:youtube|the\s+web|google|browser|for)|calculate|compute)\b",
+        _is_direct_action = bool(re.match(
+            r"^(?:open|launch|start|go\s+to|play|watch|find|look\s+(?:for|up)|"
+            r"search\s+(?:youtube|the\s+web|google|browser|for)|calculate|compute)\b",
             low_clean,
             re.IGNORECASE,
-        ):
+        )) or bool(re.search(
+            r"\b(?:want|would\s+like|need)\s+to\s+(?:search|look\s+(?:for|up)|find|play|watch|open|launch)\b",
+            low_clean,
+            re.IGNORECASE,
+        ))
+        if _is_direct_action:
             direct_resp = self._try_direct_user_action(low_clean)
             if direct_resp is not None:
                 self._record_interaction(user_message, direct_resp)
@@ -1735,23 +1741,40 @@ class AethronOrchestrator:
                 header = "Partial completion:" if any_failed else "Multi-app launch requested:"
                 return f"{header} " + "; ".join(results)
 
-        # Direct YouTube homepage open ("open youtube" / "go to youtube")
-        if low in ("open youtube", "go to youtube", "open youtube homepage", "launch youtube"):
-            wres = open_url_in_default_browser("https://www.youtube.com", approved=True)
+        # Direct YouTube homepage open ("open youtube", "go to youtube", "open chrome and open youtube")
+        m_browser_yt = re.fullmatch(
+            r"(?:open|launch|start)\s+(?:my\s+|the\s+)?(chrome|google\s+chrome|firefox|edge|microsoft\s+edge|brave)\s+and\s+(?:open|launch|start|go\s+to)\s+(?:the\s+)?youtube(?:\s+homepage)?",
+            low,
+        )
+        if m_browser_yt or low in ("open youtube", "go to youtube", "open youtube homepage", "launch youtube"):
+            from core.automation.windows_apps import normalize_app_name
+            explicit_b = normalize_app_name(m_browser_yt.group(1)) if m_browser_yt else None
+            _logger.info(
+                "[ActionRoute] kind=browser_launch target=youtube browser=%s executor=open_url_in_default_browser",
+                explicit_b or "default",
+            )
+            print(
+                f"[ActionRoute] kind=browser_launch target=youtube browser={explicit_b or 'default'} executor=open_url_in_default_browser",
+                flush=True,
+            )
+            wres = open_url_in_default_browser("https://www.youtube.com", approved=True, browser=explicit_b)
             if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                print(f"[ActionRoute] result=failed reason={wres.error or wres.output}", flush=True)
                 self._record_trace(
                     path="direct_action", intent="automation", strategy="browser_launch",
                     provider="none", model="", status="failed", verified=False,
                     evidence_kind="browser_adapter",
                 )
                 return f"[failed] Could not open YouTube: {wres.error or wres.output}"
+            print(f"[ActionRoute] result={wres.status} verified={getattr(wres, 'verified', False)}", flush=True)
             self._record_trace(
                 path="direct_action", intent="automation", strategy="browser_launch",
                 provider="none", model="", status="completed_unverified", verified=False,
                 evidence_kind="browser_launch_only",
             )
+            in_note = f" in {explicit_b}" if explicit_b else ""
             return (
-                "[completed_unverified] Requested the browser to open YouTube (https://www.youtube.com). "
+                f"[completed_unverified] Requested the browser to open YouTube{in_note} (https://www.youtube.com). "
                 "Page load and content are not independently verified."
             )
 
@@ -1874,7 +1897,12 @@ class AethronOrchestrator:
         if plan.requires_approval:
             return f"[awaiting_approval] Explicit approval required: {plan.reason}"
 
+        print(
+            f"[ActionRoute] kind={plan.action_kind} target={plan.target!r} browser={plan.browser or 'default'} executor=execute_user_directed_action",
+            flush=True,
+        )
         res = execute_user_directed_action(plan, approved=True)
+        print(f"[ActionRoute] result={res.status} verified={res.verified} error={res.error!r}", flush=True)
         status = res.status or "completed_unverified"
         if res.error:
             return f"[{status}] {res.error}"
