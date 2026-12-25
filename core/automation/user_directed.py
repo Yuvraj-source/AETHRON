@@ -336,7 +336,7 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
             target=url,
             browser=explicit_browser,
             parameters={"query": query, "url": url},
-            requires_approval=True,
+            requires_approval=False,
             status="planned",
             reason=f"Open browser search for '{query}'.",
         )

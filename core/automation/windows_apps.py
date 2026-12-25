@@ -776,6 +776,192 @@ def open_url_in_default_browser(
     )
 
 
+_SAFE_DOC_EXTS = {
+    ".docx", ".doc", ".rtf", ".pdf", ".txt", ".md",
+    ".xlsx", ".xls", ".csv", ".pptx", ".ppt",
+}
+_DOC_CATEGORY_EXTS: List[Tuple[Tuple[str, ...], Tuple[str, ...]]] = [
+    (("word", "docx", "doc"), (".docx", ".doc", ".rtf")),
+    (("pdf",), (".pdf",)),
+    (("excel", "spreadsheet", "xlsx", "xls", "csv"), (".xlsx", ".xls", ".csv")),
+    (("powerpoint", "presentation", "pptx", "ppt"), (".pptx", ".ppt")),
+    (("text", "txt", "note", "markdown", "md"), (".txt", ".md")),
+]
+_USER_FOLDER_NAMES = ("desktop", "documents", "downloads", "pictures", "music", "videos")
+
+
+def _resolve_user_folder(name: str, base_dirs: Optional[Dict[str, Path]] = None) -> Optional[Path]:
+    key = name.strip().lower()
+    if base_dirs and key in base_dirs:
+        p = Path(base_dirs[key])
+        return p if p.is_dir() else None
+    home = Path.home()
+    direct = home / key.title()
+    onedrive = home / "OneDrive" / key.title()
+    if direct.is_dir():
+        try:
+            if any(direct.iterdir()) or not onedrive.is_dir():
+                return direct
+        except OSError:
+            return direct
+    if onedrive.is_dir():
+        return onedrive
+    return direct if direct.is_dir() else None
+
+
+def open_local_file_or_folder(
+    target_phrase: str,
+    *,
+    base_dirs: Optional[Dict[str, Path]] = None,
+    opener: Optional[Callable[[str], None]] = None,
+) -> Optional[WindowsActionResult]:
+    """Safely open an explicit Windows folder or matching document file.
+
+    Returns ``None`` when ``target_phrase`` is NOT a file/folder request so
+    normal application launches proceed to :func:`resolve_windows_application`.
+    Never opens executable/script files and never picks arbitrarily when
+    multiple documents match (returns ``status="clarification_required"``).
+    """
+    raw = (target_phrase or "").strip().strip("\"'.,!?")
+    if not raw:
+        return None
+    if _EXCLUDED_APP_RE.search(raw):
+        return WindowsActionResult(
+            action_kind="open_file", target=raw, status="blocked_whatsapp_policy",
+            error="WhatsApp is strictly excluded from AETHRON automation.",
+        )
+
+    low = raw.lower()
+    # 1) Direct folder request: "desktop", "my desktop", "desktop folder", "downloads", etc.
+    m_folder = re.fullmatch(
+        r"(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos)(?:\s+folder)?",
+        low,
+    )
+    if m_folder:
+        fname = m_folder.group(1)
+        fpath = _resolve_user_folder(fname, base_dirs=base_dirs)
+        if fpath is None:
+            return WindowsActionResult(
+                action_kind="open_folder", target=fname, status="not_found",
+                error=f"Could not locate your {fname.title()} folder.",
+            )
+        try:
+            if opener is not None:
+                opener(str(fpath))
+            else:
+                os.startfile(str(fpath))  # type: ignore[attr-defined]
+        except Exception as exc:
+            return WindowsActionResult(
+                action_kind="open_folder", target=str(fpath), status="failed",
+                error=f"Failed to open {fname.title()} folder: {exc}",
+            )
+        return WindowsActionResult(
+            action_kind="open_folder", target=str(fpath), status="launched_unverified",
+            process_started=True, verified=False,
+            output=f"Opened your {fname.title()} folder.",
+        )
+
+    # 2) File / document request targeting a known folder ("a word file on my desktop",
+    #    "my document on the desktop", "report.docx on downloads", etc.).
+    m_loc = re.search(
+        r"\b(?:on|in|from)\s+(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos)(?:\s+folder)?\b",
+        low,
+    )
+    has_file_word = bool(re.search(r"\b(?:file|document|doc|docx|pdf|spreadsheet|excel|powerpoint|pptx|presentation|txt|text|note)\b", low))
+    has_doc_ext = bool(re.search(r"\.(?:docx?|rtf|pdf|txt|md|xlsx?|csv|pptx?)\b", low))
+    if not m_loc and not (has_file_word or has_doc_ext):
+        return None
+    # Guard against hijacking bare app launches like "microsoft word" or "excel".
+    if not m_loc and low in ("word", "microsoft word", "excel", "microsoft excel", "powerpoint", "microsoft powerpoint", "notepad"):
+        return None
+
+    folder_key = m_loc.group(1) if m_loc else "desktop"
+    folder_path = _resolve_user_folder(folder_key, base_dirs=base_dirs)
+    if folder_path is None:
+        return WindowsActionResult(
+            action_kind="open_file", target=raw, status="not_found",
+            error=f"Could not locate your {folder_key.title()} folder.",
+        )
+
+    # Strip the location clause and generic filler words to extract category/filename filter.
+    desc = (low[:m_loc.start()] + " " + low[m_loc.end():]).strip() if m_loc else low
+    allowed_exts = tuple(_SAFE_DOC_EXTS)
+    for keywords, exts in _DOC_CATEGORY_EXTS:
+        if any(re.search(rf"\b{kw}\b", desc) for kw in keywords):
+            allowed_exts = exts
+            break
+
+    # Extract explicit filename token if present (ignoring generic words).
+    m_ext = re.search(r"([a-z0-9_\-.]+\.(?:docx?|rtf|pdf|txt|md|xlsx?|csv|pptx?))", desc)
+    name_filter = ""
+    if m_ext:
+        name_filter = m_ext.group(1).lower()
+    else:
+        stop_words = {
+            "a", "an", "the", "my", "this", "that", "file", "files", "document",
+            "documents", "doc", "word", "pdf", "excel", "spreadsheet", "powerpoint",
+            "presentation", "text", "txt", "note", "notes", "docx", "xlsx", "pptx",
+            "folder", "on", "in", "from", "please", "open", "launch", "start",
+        }
+        tokens = [t for t in re.findall(r"[a-z0-9_\-]+", desc) if t not in stop_words and len(t) >= 2]
+        name_filter = " ".join(tokens)
+
+    try:
+        entries = [
+            p for p in folder_path.iterdir()
+            if p.is_file()
+            and not p.name.startswith("~$")  # ignore Office temp lock files
+            and p.suffix.lower() in allowed_exts
+            and p.suffix.lower() in _SAFE_DOC_EXTS
+        ]
+    except OSError as exc:
+        return WindowsActionResult(
+            action_kind="open_file", target=raw, status="failed",
+            error=f"Could not read your {folder_key.title()} folder: {exc}",
+        )
+
+    if name_filter:
+        if "." in name_filter:
+            matches = [p for p in entries if p.name.lower() == name_filter or name_filter in p.name.lower()]
+        else:
+            ftoks = name_filter.split()
+            matches = [p for p in entries if all(t in p.stem.lower() for t in ftoks)]
+    else:
+        matches = entries
+
+    matches.sort(key=lambda p: p.name.lower())
+    if not matches:
+        kind_desc = f"matching '{name_filter}'" if name_filter else f"matching ({', '.join(allowed_exts[:4])})"
+        return WindowsActionResult(
+            action_kind="open_file", target=raw, status="not_found",
+            error=f"No {kind_desc} file was found on your {folder_key.title()}.",
+        )
+    if len(matches) > 1:
+        names = ", ".join(p.name for p in matches[:5])
+        extra = f" (and {len(matches) - 5} more)" if len(matches) > 5 else ""
+        return WindowsActionResult(
+            action_kind="open_file", target=raw, status="clarification_required",
+            output=f"I found {len(matches)} matching files on your {folder_key.title()}: {names}{extra}. Which one would you like me to open?",
+        )
+
+    chosen = matches[0]
+    try:
+        if opener is not None:
+            opener(str(chosen))
+        else:
+            os.startfile(str(chosen))  # type: ignore[attr-defined]
+    except Exception as exc:
+        return WindowsActionResult(
+            action_kind="open_file", target=str(chosen), status="failed",
+            error=f"Failed to open '{chosen.name}': {exc}",
+        )
+    return WindowsActionResult(
+        action_kind="open_file", target=str(chosen), status="launched_unverified",
+        process_started=True, verified=False,
+        output=f"Opened '{chosen.name}' from your {folder_key.title()}.",
+    )
+
+
 def parse_open_intent_steps(task_description: str) -> List[Dict[str, str]]:
     """Parse single or multi-step 'open X [in Y] [and [then] [open] Z]' requests generically."""
     text = (task_description or "").strip()

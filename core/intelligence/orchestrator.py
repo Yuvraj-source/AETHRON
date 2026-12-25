@@ -529,7 +529,7 @@ class AethronOrchestrator:
         low_clean = user_message.strip()
         for _ in range(3):
             stripped = re.sub(
-                r"^(?:(?:hey|hi|hello)\s+)?(?:akari|akira|aethron)[,!.\s]+|"
+                r"^(?:(?:hey|hi|hello)[,!.\s]+)?(?:akari|akira|aethron)[,!.\s]+|"
                 r"^(?:please|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+",
                 "",
                 low_clean,
@@ -621,9 +621,9 @@ class AethronOrchestrator:
             )
             return response
 
-        # Direct user-directed browser/app execution (honest status reporting, never LLM roleplay!).
+        # Direct user-directed browser/app/file execution (honest status reporting, never LLM roleplay!).
         if re.match(
-            r"^(?:open|launch|go\s+to|play|search\s+(?:youtube|the\s+web|google|browser|for)|calculate|compute)\b",
+            r"^(?:open|launch|start|go\s+to|play|search\s+(?:youtube|the\s+web|google|browser|for)|calculate|compute)\b",
             low_clean,
             re.IGNORECASE,
         ):
@@ -1764,11 +1764,15 @@ class AethronOrchestrator:
             )
             return f"[blocked_policy] {plan.reason}"
         if plan.status == "unsupported":
-            # Support "open X", "launch X", and "go to X" for websites/URLs/domains
-            # as well as single or multi-app launches via the unified Windows resolver.
-            from core.automation.windows_apps import _WEBSITE_ALIASES, normalize_app_name
+            # Support "open X", "launch X", "start X", and "go to X" for websites/URLs/domains,
+            # Desktop/user folders and document files, and single or multi-app launches.
+            from core.automation.windows_apps import (
+                _WEBSITE_ALIASES,
+                normalize_app_name,
+                open_local_file_or_folder,
+            )
 
-            m_app = re.match(r"^(?:open|launch|go\s+to)\s+(.+)$", low)
+            m_app = re.match(r"^(?:open|launch|start|go\s+to)\s+(.+)$", low)
             if m_app:
                 raw_target = m_app.group(1).strip()
                 # Check optional explicit browser suffix: "open wikipedia.org in chrome"
@@ -1809,11 +1813,23 @@ class AethronOrchestrator:
                         "Page load and content are not independently verified."
                     )
 
+                # Local Windows folder / document file resolution (Desktop, Documents, Downloads, etc.).
+                if explicit_browser is None:
+                    fres = open_local_file_or_folder(raw_target)
+                    if fres is not None:
+                        if fres.status == "clarification_required":
+                            return f"[clarification_required] {fres.output}"
+                        if fres.status in ("not_found", "failed", "blocked_whatsapp_policy"):
+                            return f"[{fres.status}] {fres.error or fres.output}"
+                        tag = "completed_verified" if fres.verified else "completed_unverified"
+                        return f"[{tag}] {fres.output}"
+
                 parts = [
-                    p.strip(" .!?")
+                    re.sub(r"^(?:open|launch|start)\s+", "", p.strip(" .!?"), flags=re.IGNORECASE).strip()
                     for p in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", raw_target)
                     if p.strip(" .!?")
                 ]
+                parts = [p for p in parts if p]
                 # Guard against splitting a single phrase with trailing descriptors
                 if not parts:
                     parts = [raw_target]

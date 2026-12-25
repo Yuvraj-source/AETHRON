@@ -200,6 +200,81 @@ class TestCoreRecoveryRegression(unittest.TestCase):
         self.assertIn(expected_hour, dt_resp)
         self.assertIn(expected_date, dt_resp)
 
+    def test_start_launch_open_and_comma_prefix_reach_executor_without_llm(self) -> None:
+        prov = MagicMock()
+        orch = AethronOrchestrator(provider=prov)
+        ok_res = WindowsActionResult(
+            action_kind="launch_app", target="chrome", status="launched_unverified",
+            process_started=True, verified=False, output="Launched",
+        )
+        with patch("core.automation.windows_apps.launch_windows_app", return_value=ok_res) as mock_launch:
+            for cmd in (
+                "Hey Akira, open Google Chrome.",
+                "Hey, Akira, open Google Chrome.",
+                "Launch Chrome",
+                "Start Chrome",
+                "Open Microsoft Word",
+            ):
+                resp = orch.process(cmd)
+                self.assertIn("completed_unverified", resp, f"Failed for {cmd!r}: {resp!r}")
+            self.assertEqual(mock_launch.call_count, 5)
+            prov.chat.assert_not_called()
+
+    def test_chrome_search_executes_directly_without_blocking_approval(self) -> None:
+        from core.automation.user_directed import plan_user_directed_action
+
+        plan = plan_user_directed_action("Open Chrome and search for python")
+        self.assertEqual(plan.action_kind, "browser_search")
+        self.assertFalse(plan.requires_approval)
+        self.assertEqual(plan.browser.lower(), "chrome")
+        self.assertIn("search?q=python", plan.target)
+
+    def test_open_local_desktop_files_single_multiple_missing_and_whatsapp_block(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from core.automation.windows_apps import open_local_file_or_folder
+
+        opened = []
+        with tempfile.TemporaryDirectory() as tmp:
+            desk = Path(tmp) / "Desktop"
+            desk.mkdir()
+            # 1) Missing Word file -> truthful not_found
+            r_none = open_local_file_or_folder("a word file on my desktop", base_dirs={"desktop": desk}, opener=opened.append)
+            self.assertEqual(r_none.status, "not_found")
+            self.assertEqual(opened, [])
+
+            # 2) Ignore unsafe .exe files
+            (desk / "installer.exe").write_bytes(b"")
+            r_exe = open_local_file_or_folder("a file on my desktop", base_dirs={"desktop": desk}, opener=opened.append)
+            self.assertEqual(r_exe.status, "not_found")
+            self.assertEqual(opened, [])
+
+            # 3) Single matching Word file -> opens it
+            doc1 = desk / "Resume.docx"
+            doc1.write_bytes(b"docx")
+            r_one = open_local_file_or_folder("a word file on my desktop", base_dirs={"desktop": desk}, opener=opened.append)
+            self.assertEqual(r_one.status, "launched_unverified")
+            self.assertEqual(opened, [str(doc1)])
+
+            # 4) Multiple matching Word files -> asks clarification, never picks arbitrarily
+            doc2 = desk / "Report.docx"
+            doc2.write_bytes(b"docx")
+            opened.clear()
+            r_multi = open_local_file_or_folder("my word document on the desktop", base_dirs={"desktop": desk}, opener=opened.append)
+            self.assertEqual(r_multi.status, "clarification_required")
+            self.assertIn("Resume.docx", r_multi.output)
+            self.assertIn("Report.docx", r_multi.output)
+            self.assertEqual(opened, [])
+
+            # 5) WhatsApp remains blocked
+            r_wa = open_local_file_or_folder("whatsapp.txt on my desktop", base_dirs={"desktop": desk}, opener=opened.append)
+            self.assertEqual(r_wa.status, "blocked_whatsapp_policy")
+            self.assertEqual(opened, [])
+
+            # 6) Bare app launch is NOT hijacked (returns None)
+            self.assertIsNone(open_local_file_or_folder("microsoft word", base_dirs={"desktop": desk}, opener=opened.append))
+            self.assertIsNone(open_local_file_or_folder("google chrome", base_dirs={"desktop": desk}, opener=opened.append))
+
 
 if __name__ == "__main__":
     unittest.main()
