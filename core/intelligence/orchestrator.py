@@ -1741,26 +1741,69 @@ class AethronOrchestrator:
             )
             return f"[blocked_policy] {plan.reason}"
         if plan.status == "unsupported":
-            # Single OR multi-app launch ("Open Chrome, Excel, and Notepad.") via unified Windows app resolver.
-            m_app = re.match(r"^(?:open|launch)\s+(.+)$", low)
+            # Support "open X", "launch X", and "go to X" for websites/URLs/domains
+            # as well as single or multi-app launches via the unified Windows resolver.
+            from core.automation.windows_apps import _WEBSITE_ALIASES, normalize_app_name
+
+            m_app = re.match(r"^(?:open|launch|go\s+to)\s+(.+)$", low)
             if m_app:
-                raw_list = m_app.group(1).strip()
+                raw_target = m_app.group(1).strip()
+                # Check optional explicit browser suffix: "open wikipedia.org in chrome"
+                explicit_browser = None
+                m_in_b = re.search(
+                    r"\s+in\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)$",
+                    raw_target,
+                    re.IGNORECASE,
+                )
+                if m_in_b:
+                    explicit_browser = normalize_app_name(m_in_b.group(1))
+                    raw_target = raw_target[:m_in_b.start()].strip()
+
+                # Direct URL, bare domain, or known website alias -> browser opener!
+                target_url = None
+                target_label = raw_target
+                if re.match(r"^https?://[^\s]+$", raw_target, re.IGNORECASE):
+                    target_url = raw_target
+                elif raw_target in _WEBSITE_ALIASES:
+                    target_url = _WEBSITE_ALIASES[raw_target]
+                    target_label = raw_target.title()
+                elif re.fullmatch(r"(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s]*)?", raw_target, re.IGNORECASE):
+                    target_url = f"https://{raw_target}"
+                    target_label = raw_target
+
+                if target_url is not None:
+                    wres = open_url_in_default_browser(
+                        target_url,
+                        approved=True,
+                        browser=explicit_browser,
+                    )
+                    if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
+                        return f"[failed] Could not open {target_label}: {wres.error or wres.output}"
+                    tag = "completed_verified" if wres.verified else "completed_unverified"
+                    in_note = f" in {explicit_browser}" if explicit_browser else ""
+                    return (
+                        f"[{tag}] Opening {target_label}{in_note} ({target_url}). "
+                        "Page load and content are not independently verified."
+                    )
+
                 parts = [
                     p.strip(" .!?")
-                    for p in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", raw_list)
+                    for p in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", raw_target)
                     if p.strip(" .!?")
                 ]
                 # Guard against splitting a single phrase with trailing descriptors
                 if not parts:
-                    parts = [raw_list]
+                    parts = [raw_target]
                 if len(parts) == 1:
                     app_name = parts[0]
                     wres = launch_windows_app(app_name, approved=True)
                     if wres.status in ("failed", "app_not_found", "blocked_shell", "invalid_parameters"):
                         return f"[failed] Could not open '{app_name}': {wres.error or wres.output}"
+                    tag = "completed_verified" if wres.verified else "completed_unverified"
                     return (
-                        f"[completed_unverified] Launch requested for '{app_name}'. "
-                        "Window focus and interaction are not independently verified."
+                        f"[{tag}] Opened '{app_name}'."
+                        if wres.verified
+                        else f"[{tag}] Launch requested for '{app_name}'. Window focus and interaction are not independently verified."
                     )
                 # Multi-app execution with per-step honest status + cancellation check.
                 cancel_ev = getattr(self, "_cancel_event", None)

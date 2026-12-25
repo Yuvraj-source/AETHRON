@@ -174,6 +174,9 @@ class DesktopController:
         self._listen_cancelled = threading.Event()
         self._speak_lock = threading.Lock()
         self._speak_gen = 0
+        self._chat_lock = threading.Lock()
+        self._chat_gen = 0
+        self.chat_timeout_s: float = 60.0
         self._busy_chat = False
         self._busy_listen = False
         self._busy_speak = False
@@ -413,15 +416,42 @@ class DesktopController:
 
     # -- chat & conversation ---------------------------------------------
 
+    def cancel_chat(self) -> None:
+        """Invalidate any in-flight chat request so stale replies never overwrite the UI."""
+        with self._chat_lock:
+            self._chat_gen += 1
+        self._busy_chat = False
+        ev = getattr(self.orchestrator, "_cancel_event", None)
+        if ev is not None:
+            try:
+                ev.set()
+            except Exception:
+                pass
+        if not (self._busy_listen or self._busy_mission):
+            self._set_state(STATE_READY, "Cancelled")
+
     def send_message(self, text: str, *, origin: str = "text") -> Optional[threading.Thread]:
         """Send a user message to ``AethronOrchestrator.process()`` off-thread.
 
+        Uses a monotonic generation token and bounded timeout so a stalled or
+        superseded request can never leave the UI stuck on ``Thinking...``.
         When ``origin == "voice"``, the response is ALWAYS spoken audibly (if
-        TTS is available) even if global speech output is off for typed chat.
+        TTS is available) using natural speech formatting (no raw URLs).
         """
         message = (text or "").strip()
         if not message:
             return None
+
+        with self._chat_lock:
+            self._chat_gen += 1
+            my_gen = self._chat_gen
+
+        ev = getattr(self.orchestrator, "_cancel_event", None)
+        if ev is not None:
+            try:
+                ev.clear()
+            except Exception:
+                pass
 
         self._emit(
             "message",
@@ -430,13 +460,51 @@ class DesktopController:
             time=_timestamp(),
         )
 
+        def _is_current() -> bool:
+            with self._chat_lock:
+                return self._chat_gen == my_gen
+
         def _work() -> None:
             self._busy_chat = True
             self._set_state(STATE_THINKING, "Thinking…")
             errored = False
             reply = ""
+            result_box: Dict[str, Any] = {}
+            done_ev = threading.Event()
+
+            def _run_orch() -> None:
+                try:
+                    result_box["response"] = self.orchestrator.process(message)
+                except Exception as exc:
+                    result_box["error"] = exc
+                finally:
+                    done_ev.set()
+
+            inner = threading.Thread(target=_run_orch, name=f"aethron-orch-{my_gen}", daemon=True)
+            inner.start()
+
             try:
-                response = self.orchestrator.process(message)
+                finished = done_ev.wait(timeout=max(1.0, float(self.chat_timeout_s)))
+                if not _is_current() or self._shutdown.is_set():
+                    return
+                if not finished:
+                    errored = True
+                    reply = (
+                        f"The request timed out after {int(self.chat_timeout_s)}s. "
+                        "Please try again or check that the model service is responsive."
+                    )
+                    self._set_state(STATE_ERROR, "Timed out")
+                    self._emit(
+                        "message",
+                        role="assistant",
+                        text=reply,
+                        time=_timestamp(),
+                        is_error=True,
+                    )
+                    return
+                if "error" in result_box:
+                    raise result_box["error"]
+                response = result_box.get("response")
                 reply = (response or "").strip() or (
                     "I couldn't formulate a response. Please try again."
                 )
@@ -447,6 +515,8 @@ class DesktopController:
                     time=_timestamp(),
                 )
             except Exception as exc:
+                if not _is_current():
+                    return
                 errored = True
                 reply = f"I encountered an error processing your request: {exc}"
                 self._set_state(STATE_ERROR, "Error")
@@ -458,10 +528,12 @@ class DesktopController:
                     is_error=True,
                 )
             finally:
-                # Guarantee Thinking state ALWAYS terminates even on unexpected failures.
-                self._busy_chat = False
-                if errored:
-                    return
+                # Guarantee Thinking state ALWAYS resets for the active generation.
+                if _is_current():
+                    self._busy_chat = False
+
+            if errored or not _is_current():
+                return
 
             # Refresh mission view automatically after chat turns that may have
             # planned, started, paused, approved, or cancelled a mission.
@@ -478,8 +550,14 @@ class DesktopController:
                 self._set_state(STATE_READY, "Ready")
 
             should_speak = (origin == "voice") or self.settings.voice_output_enabled
-            if should_speak and self._tts_available and not self._shutdown.is_set():
-                t_tts = self.speak_text(reply)
+            if should_speak and self._tts_available and not self._shutdown.is_set() and _is_current():
+                spoken = reply
+                try:
+                    from core.voice.voice_engine import format_text_for_speech
+                    spoken = format_text_for_speech(reply) or reply
+                except Exception:
+                    pass
+                t_tts = self.speak_text(spoken)
                 if origin == "voice" and t_tts is not None:
                     # Wait for TTS playback to finish before voice session reopens mic.
                     t_tts.join(timeout=30.0)

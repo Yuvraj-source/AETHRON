@@ -19,6 +19,7 @@ identity, intelligence, memory, or permissions.
 from __future__ import annotations
 
 import enum
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 try:
     import sounddevice as sd
@@ -302,6 +304,78 @@ def _play_with_interruption(audio, sample_rate):
     return interrupted
 
 
+_STATUS_TAG_RE = re.compile(
+    r"\[(?:completed_unverified|completed_verified|launched_unverified|"
+    r"draft_ready_unverified|failed|cancelled|awaiting_approval|"
+    r"approval_required|send_approval_required|blocked_policy|"
+    r"blocked_whatsapp_policy|blocked_shell|app_not_found|"
+    r"invalid_parameters|clarification_required|unsupported)\]\s*",
+    re.IGNORECASE,
+)
+_PAREN_URL_RE = re.compile(r"\s*\(\s*https?://[^\s)]+\s*\)", re.IGNORECASE)
+_RAW_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
+_DISCLAIMER_RE = re.compile(
+    r"\s*(?:Webpage load is NOT independently verified\.?|"
+    r"Page load and content are not independently verified\.?|"
+    r"Window focus and interaction are not independently verified\.?|"
+    r"Playback start cannot be verified without Playwright\.?|"
+    r"GUI input/display state is NOT independently verified\.?|"
+    r"YouTube search page launch requested;\s*video playback start is NOT independently verified\s*\([^)]*\)\.?|"
+    r"Browser search launch requested;\s*page load is NOT independently verified\.?|"
+    r"Draft/sent state is NOT independently verified;\s*email was NOT automatically sent\.?)",
+    re.IGNORECASE,
+)
+
+_FRIENDLY_HOST_NAMES = {
+    "youtube.com": "YouTube",
+    "youtu.be": "YouTube",
+    "google.com": "Google",
+    "mail.google.com": "Gmail",
+    "wikipedia.org": "Wikipedia",
+    "github.com": "GitHub",
+    "chatgpt.com": "ChatGPT",
+}
+
+
+def _url_to_spoken_name(url: str) -> str:
+    """Convert a raw http/https URL into a concise, natural spoken site name."""
+    try:
+        host = (urlparse(url).netloc or "").lower()
+    except Exception:
+        return "the website"
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return "the website"
+    if host in _FRIENDLY_HOST_NAMES:
+        return _FRIENDLY_HOST_NAMES[host]
+    for domain, friendly in _FRIENDLY_HOST_NAMES.items():
+        if host.endswith("." + domain):
+            return friendly
+    return host
+
+
+def format_text_for_speech(text: str) -> str:
+    """Prepare core text for natural TTS playback.
+
+    - Strips structured bracketed execution status tags (e.g. ``[completed_unverified]``).
+    - Removes redundant parenthetical URLs and replaces remaining raw HTTP/HTTPS
+      URLs with short natural site names so TTS never reads URL punctuation or
+      query parameters character-by-character.
+    - Strips internal verification disclaimers from spoken audio while leaving
+      the original UI/action text untouched.
+    """
+    if not text:
+        return ""
+    cleaned = _STATUS_TAG_RE.sub("", text)
+    cleaned = _PAREN_URL_RE.sub("", cleaned)
+    cleaned = _RAW_URL_RE.sub(lambda m: _url_to_spoken_name(m.group(0)), cleaned)
+    cleaned = _DISCLAIMER_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    return cleaned
+
+
 def speak(text, mode=None) -> bool:
     """Speak ``text`` using the active (or supplied) voice mode.
 
@@ -315,6 +389,10 @@ def speak(text, mode=None) -> bool:
     if not text or not text.strip():
         return False
 
+    spoken_text = format_text_for_speech(text)
+    if not spoken_text:
+        return False
+
     mode = VoiceMode(mode) if mode is not None else _current_mode
 
     with _speak_lock:
@@ -325,7 +403,7 @@ def speak(text, mode=None) -> bool:
             if eng is not None:
                 try:
                     _apply_mode(eng, mode)
-                    eng.say(text.strip())
+                    eng.say(spoken_text)
                     eng.runAndWait()
                     return not _stop_event.is_set()
                 except Exception:
@@ -360,7 +438,7 @@ def speak(text, mode=None) -> bool:
                         _active_proc = proc
                     try:
                         if proc.stdin is not None:
-                            proc.stdin.write(text.strip())
+                            proc.stdin.write(spoken_text)
                             proc.stdin.close()
                         synth_deadline = time.monotonic() + 30.0
                         while proc.poll() is None:

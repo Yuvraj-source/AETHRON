@@ -37,7 +37,7 @@ class OllamaProvider(AIProvider):
         self,
         model: Optional[str] = None,
         base_url: Optional[str] = None,
-        timeout: int = 180,
+        timeout: int = 45,
         keep_alive: Optional[str] = None,
         **options: Any,
     ) -> None:

@@ -1,0 +1,148 @@
+"""Regression tests for Core Recovery: chat timeout/cancel, website routing, and natural TTS URL formatting."""
+
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+from core.automation.windows_apps import WindowsActionResult
+from core.intelligence.orchestrator import AethronOrchestrator
+from core.intelligence.providers.ollama import OllamaProvider
+from core.voice.voice_engine import format_text_for_speech
+from desktop.controller import DesktopController, STATE_ERROR, STATE_READY
+
+
+class TestCoreRecoveryRegression(unittest.TestCase):
+    def test_ollama_default_timeout_is_bounded(self) -> None:
+        p = OllamaProvider()
+        self.assertLessEqual(p.timeout, 60)
+
+    def test_format_text_for_speech_removes_raw_urls_and_tags(self) -> None:
+        raw_yt = (
+            "[completed_unverified] Requested the browser to open YouTube "
+            "(https://www.youtube.com). Page load and content are not independently verified."
+        )
+        spoken_yt = format_text_for_speech(raw_yt)
+        self.assertNotIn("http", spoken_yt.lower())
+        self.assertNotIn("completed_unverified", spoken_yt)
+        self.assertIn("YouTube", spoken_yt)
+
+        raw_search = (
+            "[completed_unverified] Default browser launch requested for "
+            "https://www.youtube.com/results?search_query=relaxing+music. "
+            "Webpage load is NOT independently verified."
+        )
+        spoken_search = format_text_for_speech(raw_search)
+        self.assertNotIn("http", spoken_search.lower())
+        self.assertNotIn("search_query", spoken_search)
+        self.assertIn("YouTube", spoken_search)
+
+        raw_generic = "[completed_unverified] Opening https://example.com/some/path?a=1&b=2."
+        spoken_generic = format_text_for_speech(raw_generic)
+        self.assertNotIn("http", spoken_generic.lower())
+        self.assertNotIn("?", spoken_generic)
+        self.assertIn("example.com", spoken_generic)
+
+    def test_direct_action_routes_websites_domains_and_urls_to_browser(self) -> None:
+        orch = AethronOrchestrator(provider=MagicMock())
+        ok_res = WindowsActionResult(
+            action_kind="open_browser",
+            target="https://wikipedia.org",
+            status="launched_unverified",
+            process_started=True,
+            verified=False,
+            output="Launched",
+        )
+        with patch("core.automation.windows_apps.open_url_in_default_browser", return_value=ok_res) as mock_open:
+            r1 = orch._try_direct_user_action("open wikipedia.org")
+            self.assertIn("wikipedia.org", r1)
+            self.assertIn("https://wikipedia.org", r1)
+            mock_open.assert_called_with("https://wikipedia.org", approved=True, browser=None)
+
+            r2 = orch._try_direct_user_action("go to https://github.com")
+            self.assertIn("https://github.com", r2)
+            mock_open.assert_called_with("https://github.com", approved=True, browser=None)
+
+            r3 = orch._try_direct_user_action("open wikipedia in chrome")
+            self.assertIn("chrome", r3.lower())
+            mock_open.assert_called_with("https://www.wikipedia.org", approved=True, browser="chrome")
+
+    def test_direct_action_reports_verified_only_when_adapter_verifies(self) -> None:
+        orch = AethronOrchestrator(provider=MagicMock())
+        verified_res = WindowsActionResult(
+            action_kind="launch_app", target="google chrome", status="completed_verified",
+            process_started=True, window_detected=True, verified=True, output="Opened",
+        )
+        unverified_res = WindowsActionResult(
+            action_kind="launch_app", target="google chrome", status="launched_unverified",
+            process_started=True, window_detected=False, verified=False, output="Launched",
+        )
+        with patch("core.automation.windows_apps.launch_windows_app", return_value=verified_res):
+            self.assertTrue(orch._try_direct_user_action("open google chrome").startswith("[completed_verified]"))
+        with patch("core.automation.windows_apps.launch_windows_app", return_value=unverified_res):
+            self.assertTrue(orch._try_direct_user_action("open google chrome").startswith("[completed_unverified]"))
+
+    def test_controller_chat_resets_busy_on_timeout_and_allows_retry(self) -> None:
+        gate = threading.Event()
+        calls = {"n": 0}
+
+        def fake_process(msg: str) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                gate.wait(timeout=3.0)
+                return "stale late response"
+            return "Fresh reply"
+
+        orch = MagicMock()
+        orch.process.side_effect = fake_process
+        orch._mission_engine = None
+        orch._mission_executor = None
+
+        ctrl = DesktopController(orchestrator=orch, tts_speak=lambda text: True)
+        ctrl.chat_timeout_s = 1.0
+        try:
+            t1 = ctrl.send_message("slow question")
+            t1.join(timeout=3.0)
+            self.assertFalse(ctrl._busy_chat)
+            events1 = ctrl.drain_events()
+            self.assertTrue(any(e.kind == "message" and "timed out" in e.payload.get("text", "").lower() for e in events1))
+            self.assertEqual(ctrl.state, STATE_ERROR)
+
+            # Retry works normally after timeout!
+            t2 = ctrl.send_message("retry question")
+            t2.join(timeout=3.0)
+            self.assertFalse(ctrl._busy_chat)
+            events2 = ctrl.drain_events()
+            self.assertTrue(any(e.kind == "message" and e.payload.get("text") == "Fresh reply" for e in events2))
+            self.assertEqual(ctrl.state, STATE_READY)
+        finally:
+            gate.set()
+
+    def test_controller_voice_reply_speaks_natural_text_without_raw_url(self) -> None:
+        spoken = []
+        orch = MagicMock()
+        orch.process.return_value = (
+            "[completed_unverified] Requested the browser to open YouTube "
+            "(https://www.youtube.com). Page load and content are not independently verified."
+        )
+        orch._mission_engine = None
+        orch._mission_executor = None
+
+        ctrl = DesktopController(orchestrator=orch, tts_speak=lambda text: (spoken.append(text) or True))
+        t = ctrl.send_message("open youtube", origin="voice")
+        t.join(timeout=3.0)
+        events = ctrl.drain_events()
+        # UI keeps full URL for transparency.
+        ui_replies = [e.payload["text"] for e in events if e.kind == "message" and e.payload.get("role") == "assistant"]
+        self.assertTrue(any("https://www.youtube.com" in r for r in ui_replies))
+        # TTS speaks natural text only (zero raw URLs or status tags).
+        self.assertEqual(len(spoken), 1)
+        self.assertNotIn("http", spoken[0].lower())
+        self.assertNotIn("completed_unverified", spoken[0])
+        self.assertIn("YouTube", spoken[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
