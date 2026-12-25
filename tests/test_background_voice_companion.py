@@ -246,6 +246,34 @@ class TestBackgroundVoiceCompanionService(unittest.TestCase):
             svc.stop()
             tts_thread.join(timeout=1.5)
 
+    def test_unified_session_timeouts_and_akira_shutdown_phrase(self) -> None:
+        from core.voice.companion_service import (
+            COMMAND_WAIT_TIMEOUT_S,
+            CONTROL_GRAMMAR_PHRASES,
+            SESSION_IDLE_TIMEOUT_S,
+            classify_control_command,
+        )
+
+        self.assertEqual(COMMAND_WAIT_TIMEOUT_S, 30.0)
+        self.assertEqual(SESSION_IDLE_TIMEOUT_S, 1800.0)
+        self.assertIn("akira shut down", CONTROL_GRAMMAR_PHRASES)
+        self.assertEqual(classify_control_command("Akira shut down"), "shutdown")
+        self.assertTrue(DesktopSettings().keep_voice_service_running)
+
+        svc = VoiceCompanionService(port=_free_port(), orchestrator=MagicMock())
+        # Before first command: waits up to 30s, then returns to standby.
+        self.assertIsNone(svc.evaluate_session_timeout(100.0 + 29.9, session_started_at=100.0, last_activity_at=100.0, has_handled_command=False))
+        self.assertEqual(
+            svc.evaluate_session_timeout(100.0 + 30.0, session_started_at=100.0, last_activity_at=100.0, has_handled_command=False),
+            "command_wait_timeout",
+        )
+        # After valid command: stays open for follow-up up to 30 minutes (1800s).
+        self.assertIsNone(svc.evaluate_session_timeout(100.0 + 600.0, session_started_at=100.0, last_activity_at=100.0 + 500.0, has_handled_command=True))
+        self.assertEqual(
+            svc.evaluate_session_timeout(100.0 + 1800.0, session_started_at=100.0, last_activity_at=100.0 + 1700.0, has_handled_command=True),
+            "session_timeout",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

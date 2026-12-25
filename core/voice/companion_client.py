@@ -102,17 +102,29 @@ class CompanionClient:
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             )
         try:
+            log_path = REPO_ROOT / "data" / "companion_service.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        except OSError:
+            log_fh = None
+        try:
             subprocess.Popen(
                 [exe, "-m", "core.voice.companion_service"],
                 cwd=str(REPO_ROOT),
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+                stderr=log_fh if log_fh is not None else subprocess.DEVNULL,
                 creationflags=creationflags,
                 close_fds=True,
             )
         except OSError:
             return False
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
 
         deadline = time.monotonic() + max(0.2, float(wait_seconds))
         while time.monotonic() < deadline:

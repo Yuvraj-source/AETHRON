@@ -75,6 +75,10 @@ CONTROL_GRAMMAR_PHRASES = (
     "stop listening",
     "mute microphone",
     "mute mic",
+    "akira shut down",
+    "akira stop talking",
+    "akira cancel",
+    "akira stop",
     "hey akira stop",
     "hey akira cancel",
     "hey akira shut down",
@@ -83,6 +87,10 @@ CONTROL_GRAMMAR_PHRASES = (
 CTRL_MIN_CONFIDENCE = 0.70
 ECHO_GUARD_SECONDS = 0.35
 WORKER_TIMEOUT_SECONDS = 90.0
+
+# Single source of truth for Akira voice session timeouts:
+COMMAND_WAIT_TIMEOUT_S = 30.0       # Wait up to 30s for the first command after "Hey Akira"
+SESSION_IDLE_TIMEOUT_S = 1800.0     # Keep follow-up session alive up to 30 minutes of inactivity/lifetime
 
 
 def _is_likely_echo(heard_text: str, speaking_text: str) -> bool:
@@ -161,7 +169,8 @@ class VoiceCompanionService:
         stt_stop_fn: Optional[Callable[[], None]] = None,
         tts_speak_fn: Optional[Callable[..., bool]] = None,
         tts_stop_fn: Optional[Callable[[], None]] = None,
-        idle_timeout_s: float = 25.0,
+        idle_timeout_s: float = SESSION_IDLE_TIMEOUT_S,
+        command_wait_timeout_s: float = COMMAND_WAIT_TIMEOUT_S,
         max_empty_turns: int = 2,
         mic_enabled: bool = True,
     ) -> None:
@@ -175,6 +184,7 @@ class VoiceCompanionService:
         self._tts_speak_fn = tts_speak_fn
         self._tts_stop_fn = tts_stop_fn
         self.idle_timeout_s = float(idle_timeout_s)
+        self.command_wait_timeout_s = float(command_wait_timeout_s)
         self.max_empty_turns = max(1, int(max_empty_turns))
 
         self._lock = threading.Lock()
@@ -209,6 +219,7 @@ class VoiceCompanionService:
         self._speaking_text: str = ""
         self._echo_guard_until: float = 0.0
         self._mode: str = "standby"
+        self._last_command_handled: bool = False
         self._tts_active = threading.Event()
         self._worker_active = threading.Event()
         self._tts_queue: "queue.Queue[Tuple[int, str, Optional[Dict[str, float]]]]" = queue.Queue(maxsize=4)
@@ -294,6 +305,8 @@ class VoiceCompanionService:
                 "stt_ready": self._stt_ready,
                 "tts_backend": self._tts_backend,
                 "idle_timeout_s": self.idle_timeout_s,
+                "command_wait_timeout_s": self.command_wait_timeout_s,
+                "session_timeout_s": self.idle_timeout_s,
                 "last_transcript": self._last_transcript,
                 "last_reply": self._last_reply,
                 "last_error": self._last_error,
@@ -416,6 +429,28 @@ class VoiceCompanionService:
         with self._lock:
             return self._task_gen
 
+    def evaluate_session_timeout(
+        self,
+        now: float,
+        *,
+        session_started_at: float,
+        last_activity_at: float,
+        has_handled_command: bool,
+    ) -> Optional[str]:
+        """Single-source-of-truth timeout evaluator for active voice sessions.
+
+        - Before the first valid command is handled: expire after ``command_wait_timeout_s`` (default 30s).
+        - After a valid command is handled: keep follow-up session alive up to ``idle_timeout_s`` (default 30m)
+          of inactivity or total session lifetime.
+        """
+        if not has_handled_command:
+            if (now - last_activity_at) >= self.command_wait_timeout_s:
+                return "command_wait_timeout"
+            return None
+        if (now - last_activity_at) >= self.idle_timeout_s or (now - session_started_at) >= self.idle_timeout_s:
+            return "session_timeout"
+        return None
+
     def _enqueue_speech(self, text: str, *, gen: Optional[int] = None, latency_info: Optional[Dict[str, float]] = None) -> bool:
         """Queue TTS playback on the dedicated ``akari-tts`` thread without blocking mic monitoring."""
         clean = (text or "").strip()
@@ -512,6 +547,7 @@ class VoiceCompanionService:
 
                 with self._lock:
                     self._last_transcript = transcript
+                    self._last_command_handled = True
 
                 ctrl_cmd = classify_control_command(transcript)
                 if ctrl_cmd is not None:
@@ -849,10 +885,15 @@ class VoiceCompanionService:
                     ctrl_rec = KaldiRecognizer(vosk_model, SAMPLE_RATE, ctrl_grammar)
                     ctrl_rec.SetWords(True)
 
-                    # Strict non-blocking single-command state machine:
+                    # Unified non-blocking session state machine:
                     # "standby" | "ack" | "listening" | "busy"
+                    # - 30s wait for first command after wake (command_wait_timeout_s)
+                    # - 30m follow-up inactivity/session lifetime after a valid command (idle_timeout_s)
                     mode = "standby"
                     busy_since = time.monotonic()
+                    session_started_at = time.monotonic()
+                    last_activity_at = time.monotonic()
+                    has_handled_command = False
                     was_active = False
 
                     def _set_mode(new_mode: str) -> None:
@@ -879,13 +920,15 @@ class VoiceCompanionService:
                         listen_start = time.monotonic()
 
                     def _enter_standby(detail: str = 'AKIRA STANDBY (dormant) | Say "Hey Akira"') -> None:
-                        nonlocal was_active
+                        nonlocal was_active, has_handled_command
                         was_active = False
+                        has_handled_command = False
                         _reset_vad()
                         wake_rec.Reset()
                         ctrl_rec.Reset()
                         with self._lock:
                             self._session_active = False
+                            self._last_command_handled = False
                         _set_mode("standby")
                         self._set_state(STATE_STANDBY, detail)
 
@@ -924,13 +967,19 @@ class VoiceCompanionService:
                                 was_active = True
                             elif not in_echo_guard:
                                 was_active = False
+                                session_started_at = now
+                                last_activity_at = now
+                                has_handled_command = False
                                 ctrl_rec.Reset()
                                 _reset_vad()
                                 _set_mode("listening")
-                                self._set_state(STATE_LISTENING, "Listening for one command...")
+                                self._set_state(
+                                    STATE_LISTENING,
+                                    f"Listening for command (up to {int(self.command_wait_timeout_s)}s)...",
+                                )
 
-                        # Transition busy -> standby once worker & TTS finish AND echo tail drains.
-                        # Never loop spontaneously back into active listening after a response.
+                        # Transition busy -> follow-up listening (if valid command handled & within 30m)
+                        # or back to dormant standby once worker & TTS finish AND echo tail drains.
                         elif mode == "busy":
                             is_busy = (
                                 self._worker_active.is_set()
@@ -948,7 +997,44 @@ class VoiceCompanionService:
                                     self._cancel_all_and_bump_gens()
                                     _enter_standby("Worker timed out — returned to standby.")
                             elif was_active and not in_echo_guard:
-                                _enter_standby()
+                                with self._lock:
+                                    cmd_ok = self._last_command_handled
+                                    self._last_command_handled = False
+                                if cmd_ok:
+                                    has_handled_command = True
+                                    last_activity_at = now
+                                timeout_reason = self.evaluate_session_timeout(
+                                    now,
+                                    session_started_at=session_started_at,
+                                    last_activity_at=last_activity_at,
+                                    has_handled_command=has_handled_command,
+                                )
+                                if timeout_reason is not None or not self._session_active:
+                                    _enter_standby(f"Session ended ({timeout_reason or 'closed'}) — returned to standby.")
+                                else:
+                                    was_active = False
+                                    ctrl_rec.Reset()
+                                    _reset_vad()
+                                    _set_mode("listening")
+                                    self._set_state(
+                                        STATE_LISTENING,
+                                        "Ready for follow-up command..."
+                                        if has_handled_command
+                                        else f"Listening for command (up to {int(self.command_wait_timeout_s)}s)...",
+                                    )
+
+                        # Unified timeout check while actively waiting for a command or follow-up.
+                        elif mode == "listening":
+                            timeout_reason = self.evaluate_session_timeout(
+                                now,
+                                session_started_at=session_started_at,
+                                last_activity_at=last_activity_at,
+                                has_handled_command=has_handled_command,
+                            )
+                            if timeout_reason is not None:
+                                _enter_standby(
+                                    f"Session timed out ({timeout_reason}) — returned to silent standby."
+                                )
 
                         try:
                             raw = audio_q.get(timeout=0.1)
@@ -1033,6 +1119,8 @@ class VoiceCompanionService:
                                         self._cmd_queue.put_nowait((t_gen, audio_np, time.monotonic()))
                                         was_active = True
                                         busy_since = time.monotonic()
+                                        with self._lock:
+                                            self._last_command_handled = False
                                         _set_mode("busy")
                                         self._set_state(STATE_PROCESSING, "Transcribing spoken command...")
                                     except _queue.Full:
@@ -1041,8 +1129,14 @@ class VoiceCompanionService:
                             else:
                                 silence_start = None
 
-                        if (time.monotonic() - listen_start) > speech_to_text.LISTEN_TIMEOUT:
-                            _enter_standby("No command heard — returned to standby.")
+                        timeout_reason = self.evaluate_session_timeout(
+                            time.monotonic(),
+                            session_started_at=session_started_at,
+                            last_activity_at=last_activity_at,
+                            has_handled_command=has_handled_command,
+                        )
+                        if timeout_reason is not None:
+                            _enter_standby(f"Session timed out ({timeout_reason}) — returned to silent standby.")
 
             except Exception as exc:
                 with self._lock:
@@ -1297,6 +1391,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _sys.stderr = log_fh
         except OSError:
             pass
+    try:
+        print(
+            f"[Companion:start] pid={os.getpid()} port={args.port} "
+            f"cmd_wait={COMMAND_WAIT_TIMEOUT_S:.0f}s session_timeout={SESSION_IDLE_TIMEOUT_S:.0f}s "
+            f"at={datetime.now().isoformat(timespec='seconds')}",
+            flush=True,
+        )
+    except Exception:
+        pass
     if not svc.start(block=True):
         try:
             print(f"AETHRON Akari Voice Companion is already running on 127.0.0.1:{args.port}.", flush=True)
