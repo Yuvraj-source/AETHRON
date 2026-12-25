@@ -21,11 +21,12 @@ from collections import deque
 from datetime import datetime
 import json
 import os
+import queue
 import re
 import socket
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from core.voice.companion_client import (
     CompanionClient,
@@ -58,6 +59,55 @@ _CTRL_PREFIX_RE = re.compile(
     r"^(?:please|can\s+you|could\s+you|just)\s+",
     re.IGNORECASE,
 )
+
+# Verified in-vocabulary Vosk control phrases for continuous low-latency interruption
+# while Akari is speaking, processing, executing, or listening.
+CONTROL_GRAMMAR_PHRASES = (
+    "stop",
+    "stop talking",
+    "stop speaking",
+    "be quiet",
+    "quiet",
+    "silence",
+    "hush",
+    "shut up",
+    "cancel",
+    "cancel that",
+    "interrupt",
+    "abort",
+    "never mind",
+    "shut down",
+    "shutdown",
+    "exit",
+    "exit akira",
+    "quit",
+    "turn off",
+    "power off",
+    "stop listening",
+    "mute microphone",
+    "mute mic",
+    "hey akira stop",
+    "hey akira cancel",
+    "hey akira shut down",
+    "hey akira stop talking",
+    "hey a curry stop",
+    "hey a curry cancel",
+    "hey a curry shut down",
+    "hey a curry stop talking",
+    "hey a carrie shut down",
+)
+CTRL_MIN_CONFIDENCE = 0.60
+
+
+def _is_likely_echo(heard_text: str, speaking_text: str) -> bool:
+    """Reject bare single-word control matches that appear in Akari's own active speech."""
+    heard = " ".join((heard_text or "").lower().split())
+    if not heard or " " in heard:
+        return False
+    if not speaking_text:
+        return False
+    speaking_low = f" {' '.join(speaking_text.lower().split())} "
+    return f" {heard} " in speaking_low
 
 
 def classify_control_command(text: str) -> Optional[str]:
@@ -168,6 +218,12 @@ class VoiceCompanionService:
         self._session_active: bool = False
         self._started_at: float = time.time()
         self._speech_gen: int = 0
+        self._task_gen: int = 0
+        self._speaking_text: str = ""
+        self._tts_active = threading.Event()
+        self._worker_active = threading.Event()
+        self._tts_queue: "queue.Queue[Tuple[int, str, Optional[Dict[str, float]]]]" = queue.Queue(maxsize=4)
+        self._cmd_queue: "queue.Queue[Tuple[int, Any, float]]" = queue.Queue(maxsize=2)
         self._events: Deque[Dict[str, Any]] = deque(maxlen=40)
 
         # Probe real initial device/backend info once (never fake healthy status).
@@ -195,6 +251,8 @@ class VoiceCompanionService:
         self._server_sock: Optional[socket.socket] = None
         self._ipc_thread: Optional[threading.Thread] = None
         self._voice_thread: Optional[threading.Thread] = None
+        self._tts_thread: Optional[threading.Thread] = None
+        self._worker_thread: Optional[threading.Thread] = None
 
     # -- internal state --------------------------------------------------
 
@@ -318,12 +376,67 @@ class VoiceCompanionService:
         with self._lock:
             self._speech_gen += 1
             gen = self._speech_gen
+            self._speaking_text = ""
+        self._tts_active.clear()
+        while True:
+            try:
+                self._tts_queue.get_nowait()
+            except queue.Empty:
+                break
         self._tts_stop()
         return gen
+
+    def _cancel_all_and_bump_gens(self) -> Tuple[int, int]:
+        """Cancel active TTS, clear pending speech, cancel active orchestrator task, and bump both gens."""
+        with self._lock:
+            self._speech_gen += 1
+            self._task_gen += 1
+            s_gen = self._speech_gen
+            t_gen = self._task_gen
+            self._speaking_text = ""
+        self._tts_active.clear()
+        while True:
+            try:
+                self._tts_queue.get_nowait()
+            except queue.Empty:
+                break
+        while True:
+            try:
+                self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._orchestrator is not None:
+            ev = getattr(self._orchestrator, "_cancel_event", None)
+            if ev is not None:
+                try:
+                    ev.set()
+                except Exception:
+                    pass
+        self._tts_stop()
+        self._stt_stop()
+        return s_gen, t_gen
 
     def _current_speech_gen(self) -> int:
         with self._lock:
             return self._speech_gen
+
+    def _current_task_gen(self) -> int:
+        with self._lock:
+            return self._task_gen
+
+    def _enqueue_speech(self, text: str, *, gen: Optional[int] = None, latency_info: Optional[Dict[str, float]] = None) -> bool:
+        """Queue TTS playback on the dedicated ``akari-tts`` thread without blocking mic monitoring."""
+        clean = (text or "").strip()
+        if not clean or self._shutdown.is_set() or not self._mic_enabled.is_set():
+            return False
+        use_gen = self._current_speech_gen() if gen is None else gen
+        if use_gen != self._current_speech_gen():
+            return False
+        try:
+            self._tts_queue.put_nowait((use_gen, clean, latency_info))
+            return True
+        except queue.Full:
+            return False
 
     def _speak_if_current(self, text: str, gen: int) -> bool:
         """Speak ONLY if no newer cancel/interrupt/shutdown bumped ``_speech_gen``."""
@@ -332,6 +445,162 @@ class VoiceCompanionService:
         if self._current_speech_gen() != gen:
             return False
         return self._tts_speak(text)
+
+    def _tts_worker_loop(self) -> None:
+        """Dedicated TTS playback thread so ``akari-voice`` never stops monitoring audio."""
+        while not self._shutdown.is_set():
+            try:
+                gen, text, latency_info = self._tts_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._shutdown.is_set() or not self._mic_enabled.is_set():
+                continue
+            if gen != self._current_speech_gen():
+                continue
+            self._tts_active.set()
+            with self._lock:
+                self._speaking_text = text
+            self._set_state(STATE_SPEAKING, "Speaking response.")
+            t0 = time.monotonic()
+            try:
+                if gen == self._current_speech_gen() and not self._shutdown.is_set():
+                    self._tts_speak(text)
+            finally:
+                tts_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                with self._lock:
+                    self._speaking_text = ""
+                    if latency_info is not None:
+                        info = dict(latency_info)
+                        info["tts_ms"] = tts_ms
+                        info["total_ms"] = round(
+                            info.get("stt_ms", 0.0) + info.get("process_ms", 0.0) + tts_ms,
+                            1,
+                        )
+                        self._last_latency_ms = info
+                        try:
+                            print(
+                                f"[Latency] stt={info.get('stt_ms', 0)}ms process={info.get('process_ms', 0)}ms "
+                                f"tts={tts_ms}ms total={info['total_ms']}ms",
+                                flush=True,
+                            )
+                        except Exception:
+                            pass
+                self._tts_active.clear()
+
+    def _cmd_worker_loop(self) -> None:
+        """Dedicated STT + Orchestrator worker thread so mic capture/control never blocks."""
+        from core.voice import speech_to_text
+
+        while not self._shutdown.is_set():
+            try:
+                task_gen, audio_np, t_turn_start = self._cmd_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._shutdown.is_set() or not self._mic_enabled.is_set():
+                continue
+            if task_gen != self._current_task_gen():
+                continue
+
+            self._worker_active.set()
+            try:
+                t_stt0 = time.monotonic()
+                model = speech_to_text._get_model()
+                if model is None or self._shutdown.is_set() or task_gen != self._current_task_gen():
+                    continue
+                audio = speech_to_text._prepare_audio_for_whisper(audio_np)
+                segments, _ = model.transcribe(audio, language="en", vad_filter=True, beam_size=5)
+                transcript = speech_to_text._filter_reliable_segments(segments)
+                stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
+
+                if self._shutdown.is_set() or not self._mic_enabled.is_set() or task_gen != self._current_task_gen():
+                    continue
+                if not transcript:
+                    continue
+
+                with self._lock:
+                    self._last_transcript = transcript
+
+                ctrl_cmd = classify_control_command(transcript)
+                if ctrl_cmd is not None:
+                    self._execute_control_command(ctrl_cmd, source="stt")
+                    continue
+
+                low_t = transcript.lower().strip(" .!?")
+                if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
+                    with self._lock:
+                        self._session_active = False
+                    self._enqueue_speech("Standing by.", gen=self._current_speech_gen())
+                    continue
+
+                my_speech_gen = self._current_speech_gen()
+                # Clear stale cancel flag on orchestrator before starting a fresh turn.
+                orch = self._get_orchestrator()
+                ev = getattr(orch, "_cancel_event", None)
+                if ev is not None:
+                    try:
+                        ev.clear()
+                    except Exception:
+                        pass
+
+                self._set_state(STATE_PROCESSING, f"Processing: {transcript}")
+                t_proc0 = time.monotonic()
+                try:
+                    reply = str(orch.process(transcript) or "").strip()
+                except Exception as exc:
+                    reply = f"I encountered an error: {exc}"
+                    self._set_state(STATE_ERROR, reply)
+                proc_ms = round((time.monotonic() - t_proc0) * 1000.0, 1)
+
+                # Guard against stale responses returning after a newer cancel/stop/shutdown!
+                if (
+                    self._shutdown.is_set()
+                    or not self._mic_enabled.is_set()
+                    or task_gen != self._current_task_gen()
+                    or my_speech_gen != self._current_speech_gen()
+                ):
+                    continue
+                if not reply:
+                    reply = "I didn't have a response for that."
+                with self._lock:
+                    self._last_reply = reply
+
+                self._enqueue_speech(
+                    reply,
+                    gen=my_speech_gen,
+                    latency_info={"stt_ms": stt_ms, "process_ms": proc_ms},
+                )
+            except Exception as exc:
+                self._set_state(STATE_ERROR, f"Worker error: {exc}")
+            finally:
+                self._worker_active.clear()
+
+    def _execute_control_command(self, ctrl_cmd: str, *, source: str = "voice") -> None:
+        """Execute a deterministic urgent control command immediately with zero LLM delay."""
+        print(f"[Control:{source}] {ctrl_cmd}", flush=True)
+        if ctrl_cmd == "shutdown":
+            self._cancel_all_and_bump_gens()
+            with self._lock:
+                self._session_active = False
+            self._set_state(STATE_STOPPED, f"Shutdown requested via {source}.")
+            threading.Thread(target=self.stop, daemon=True).start()
+            return
+        if ctrl_cmd == "mute":
+            self._cancel_all_and_bump_gens()
+            self.set_mic_enabled(False)
+            return
+        if ctrl_cmd == "stop_speaking":
+            self._cancel_speech_and_bump_gen()
+            self._set_state(
+                STATE_LISTENING if self._session_active else STATE_STANDBY,
+                f"Speech stopped via {source}.",
+            )
+            return
+        if ctrl_cmd == "cancel":
+            self._cancel_all_and_bump_gens()
+            with self._lock:
+                self._session_active = False
+            self._set_state(STATE_STANDBY, f"Active response/task cancelled via {source}.")
+            return
 
     def _tts_stop(self) -> None:
         if self._tts_stop_fn is not None:
@@ -393,13 +662,13 @@ class VoiceCompanionService:
             self._cancel_speech_and_bump_gen()
             return {"ok": True, "status": self.status()}
         if cmd == "cancel":
-            self._cancel_speech_and_bump_gen()
+            self._cancel_all_and_bump_gens()
             with self._lock:
                 self._session_active = False
             self._set_state(STATE_STANDBY, "Cancelled active speech/task via IPC.")
             return {"ok": True, "status": self.status()}
         if cmd == "shutdown":
-            self._cancel_speech_and_bump_gen()
+            self._cancel_all_and_bump_gens()
             self._set_state(STATE_STOPPED, "Shutdown requested via IPC.")
             threading.Thread(target=self.stop, daemon=True).start()
             return {"ok": True, "shutting_down": True}
@@ -507,11 +776,13 @@ class VoiceCompanionService:
         return speech_to_text._filter_reliable_segments(segments)
 
     def _persistent_voice_loop(self) -> None:
-        """Open ONE persistent microphone stream and keep it OPEN across standby,
-        wake, command capture, execution, TTS (frames paused), and follow-ups."""
+        """Open ONE persistent microphone stream and continuously monitor wake/control
+        phrases without ever blocking on TTS playback, Whisper STT, or LLM processing."""
         import queue as _queue
+        import numpy as np
         from vosk import KaldiRecognizer, Model
         from core.audio.audio_manager import open_input_stream
+        from core.voice import speech_to_text
         from core.voice.wake_listener import (
             MIN_CONFIDENCE,
             MODEL_PATH,
@@ -529,7 +800,8 @@ class VoiceCompanionService:
             return
 
         vosk_model = Model(str(MODEL_PATH))
-        grammar = json.dumps(list(WAKE_ALIASES) + ["[unk]"])
+        wake_grammar = json.dumps(list(WAKE_ALIASES) + ["[unk]"])
+        ctrl_grammar = json.dumps(list(CONTROL_GRAMMAR_PHRASES) + ["[unk]"])
 
         while not self._shutdown.is_set():
             if not self._mic_enabled.is_set():
@@ -575,155 +847,198 @@ class VoiceCompanionService:
                         self._wake_listener_running = True
                         self._mic_device = mic_label
                         self._last_mic_error = ""
-                    recognizer = KaldiRecognizer(vosk_model, SAMPLE_RATE, grammar)
-                    recognizer.SetWords(True)
-                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
 
-                    while not self._shutdown.is_set() and self._mic_enabled.is_set():
-                        try:
-                            raw = audio_q.get(timeout=0.25)
-                        except _queue.Empty:
-                            continue
+                    wake_rec = KaldiRecognizer(vosk_model, SAMPLE_RATE, wake_grammar)
+                    wake_rec.SetWords(True)
+                    ctrl_rec = KaldiRecognizer(vosk_model, SAMPLE_RATE, ctrl_grammar)
+                    ctrl_rec.SetWords(True)
 
-                        # Track lightweight live RMS level without allocating large buffers.
-                        try:
-                            import array as _arr
-                            samples = _arr.array("h")
-                            samples.frombytes(raw)
-                            if samples:
-                                mean_sq = sum(s * s for s in samples) / len(samples)
-                                rms_val = (mean_sq ** 0.5) / 32768.0
-                                with self._lock:
-                                    self._last_rms = rms_val
-                                    self._frames_processed += 1
-                        except Exception:
-                            pass
+                    # Lightweight non-blocking state machine: "standby" | "listening" | "busy"
+                    mode = "standby"
+                    session_last_activity = time.monotonic()
+                    empty_turns = 0
+                    was_active = False
 
-                        if not recognizer.AcceptWaveform(raw):
-                            continue
-                        res = json.loads(recognizer.Result())
+                    # Chunk-by-chunk VAD endpointing buffers for "listening" mode
+                    captured: List[Any] = []
+                    pre_roll: Deque[Any] = deque(maxlen=5)
+                    noise_samples: Deque[float] = deque(maxlen=8)
+                    speech_started = False
+                    silence_start: Optional[float] = None
+                    listen_start = time.monotonic()
+
+                    def _reset_vad() -> None:
+                        nonlocal speech_started, silence_start, listen_start
+                        captured.clear()
+                        pre_roll.clear()
+                        noise_samples.clear()
+                        speech_started = False
+                        silence_start = None
+                        listen_start = time.monotonic()
+
+                    def _check_control(raw_bytes: bytes) -> Optional[str]:
+                        if not ctrl_rec.AcceptWaveform(raw_bytes):
+                            return None
+                        res = json.loads(ctrl_rec.Result())
                         raw_heard = " ".join(res.get("text", "").lower().split())
                         cleaned = strip_unk_tokens(raw_heard)
                         if not cleaned:
-                            continue
+                            return None
                         words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
-                        conf = sum(w.get("conf", 0) for w in words) / len(words) if words else 0
-                        print(f"[Wake:heard] raw={raw_heard!r} cleaned={cleaned!r} conf={conf:.2f}")
-                        if not matches_wake_phrase(raw_heard):
-                            continue
-                        if conf < MIN_CONFIDENCE:
-                            print(f"[Wake:rejected] low confidence ({conf:.2f} < {MIN_CONFIDENCE:.2f})")
+                        conf = sum(w.get("conf", 0) for w in words) / len(words) if words else 0.0
+                        ctrl_kind = classify_control_command(cleaned)
+                        if not ctrl_kind:
+                            return None
+                        if conf < CTRL_MIN_CONFIDENCE:
+                            print(f"[Control:rejected] {cleaned!r} conf={conf:.2f} < {CTRL_MIN_CONFIDENCE:.2f}", flush=True)
+                            return None
+                        if self._tts_active.is_set() and _is_likely_echo(cleaned, self._speaking_text):
+                            print(f"[Control:echo_ignored] {cleaned!r} appears in active TTS text", flush=True)
+                            return None
+                        print(f"[Control:heard] {cleaned!r} -> {ctrl_kind} (conf={conf:.2f})", flush=True)
+                        return ctrl_kind
+
+                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
+
+                    while not self._shutdown.is_set() and self._mic_enabled.is_set():
+                        # Transition from busy -> listening or standby once worker & TTS are both idle.
+                        if mode == "busy":
+                            is_busy = (
+                                self._worker_active.is_set()
+                                or self._tts_active.is_set()
+                                or not self._tts_queue.empty()
+                                or not self._cmd_queue.empty()
+                            )
+                            if is_busy:
+                                was_active = True
+                            elif was_active:
+                                was_active = False
+                                ctrl_rec.Reset()
+                                if (
+                                    self._session_active
+                                    and empty_turns < self.max_empty_turns
+                                    and (time.monotonic() - session_last_activity) < self.idle_timeout_s
+                                ):
+                                    _reset_vad()
+                                    mode = "listening"
+                                    self._set_state(STATE_LISTENING, "Listening for command...")
+                                else:
+                                    with self._lock:
+                                        self._session_active = False
+                                    wake_rec.Reset()
+                                    mode = "standby"
+                                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
+
+                        try:
+                            raw = audio_q.get(timeout=0.1)
+                        except _queue.Empty:
                             continue
 
-                        # Wake detected! Stream STAYS OPEN continuously!
+                        # Track lightweight live RMS level continuously (even during TTS!).
+                        chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                        if chunk.size == 0:
+                            continue
+                        rms_val = float(np.sqrt(np.mean(chunk * chunk)))
                         with self._lock:
-                            self._session_active = True
-                            self._last_wake_at = datetime.now().strftime("%H:%M:%S")
-                            self._last_wake_phrase = cleaned
-                        self._set_state(STATE_WAKE_DETECTED, f'Wake phrase detected ({cleaned!r}, conf={conf:.2f}).')
+                            self._last_rms = rms_val
+                            self._frames_processed += 1
 
-                        # Speak wake ack (drain mic queue after playback so Akari never hears herself).
-                        self._set_state(STATE_SPEAKING, "Acknowledging wake phrase.")
-                        self._tts_speak("I'm here. Listening.")
-                        while not audio_q.empty():
-                            try:
-                                audio_q.get_nowait()
-                            except _queue.Empty:
+                        # 1) Always check urgent control phrases during busy/listening/standby.
+                        ctrl_cmd = _check_control(raw)
+                        if ctrl_cmd is not None:
+                            self._execute_control_command(ctrl_cmd, source="voice_interrupt")
+                            ctrl_rec.Reset()
+                            wake_rec.Reset()
+                            was_active = False
+                            if ctrl_cmd in ("shutdown", "mute"):
                                 break
+                            if ctrl_cmd == "stop_speaking" and self._session_active:
+                                session_last_activity = time.monotonic()
+                                _reset_vad()
+                                mode = "listening"
+                            else:
+                                with self._lock:
+                                    self._session_active = False
+                                mode = "standby"
+                            continue
 
-                        empty_turns = 0
-                        last_activity = time.monotonic()
-                        while (
-                            not self._shutdown.is_set()
-                            and self._mic_enabled.is_set()
-                            and empty_turns < self.max_empty_turns
-                            and (time.monotonic() - last_activity) < self.idle_timeout_s
-                        ):
-                            t_turn_start = time.monotonic()
-                            self._set_state(STATE_LISTENING, "Listening for command...")
-                            t_stt0 = time.monotonic()
-                            transcript = self._capture_command_from_queue(audio_q)
-                            stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
-                            if self._shutdown.is_set() or not self._mic_enabled.is_set():
-                                break
-                            if not transcript:
-                                empty_turns += 1
+                        # 2) Mode-specific audio handling (non-blocking!).
+                        if mode == "standby":
+                            if not wake_rec.AcceptWaveform(raw):
+                                continue
+                            res = json.loads(wake_rec.Result())
+                            raw_heard = " ".join(res.get("text", "").lower().split())
+                            cleaned = strip_unk_tokens(raw_heard)
+                            if not cleaned:
+                                continue
+                            words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
+                            conf = sum(w.get("conf", 0) for w in words) / len(words) if words else 0.0
+                            print(f"[Wake:heard] raw={raw_heard!r} cleaned={cleaned!r} conf={conf:.2f}", flush=True)
+                            if not matches_wake_phrase(raw_heard):
+                                continue
+                            if conf < MIN_CONFIDENCE:
+                                print(f"[Wake:rejected] low confidence ({conf:.2f} < {MIN_CONFIDENCE:.2f})", flush=True)
                                 continue
 
+                            # Wake detected! Queue ack asynchronously so mic stays LIVE during ack too!
+                            with self._lock:
+                                self._session_active = True
+                                self._last_wake_at = datetime.now().strftime("%H:%M:%S")
+                                self._last_wake_phrase = cleaned
                             empty_turns = 0
-                            last_activity = time.monotonic()
-                            with self._lock:
-                                self._last_transcript = transcript
-                            low_t = transcript.lower().strip(" .!?")
-                            ctrl_cmd = classify_control_command(transcript)
-                            if ctrl_cmd == "shutdown":
-                                self._cancel_speech_and_bump_gen()
-                                self._set_state(STATE_STOPPED, "Voice shutdown requested.")
-                                threading.Thread(target=self.stop, daemon=True).start()
-                                break
-                            if ctrl_cmd == "mute":
-                                self._cancel_speech_and_bump_gen()
-                                self.set_mic_enabled(False)
-                                break
-                            if ctrl_cmd == "stop_speaking":
-                                self._cancel_speech_and_bump_gen()
-                                continue
-                            if ctrl_cmd == "cancel":
-                                self._cancel_speech_and_bump_gen()
-                                self._set_state(STATE_STANDBY, "Active command cancelled by user.")
-                                break
-                            if any(phrase in low_t for phrase in EXIT_SESSION_PHRASES):
-                                self._set_state(STATE_SPEAKING, "Closing active voice session.")
-                                self._tts_speak("Standing by.")
-                                break
+                            session_last_activity = time.monotonic()
+                            self._set_state(STATE_WAKE_DETECTED, f'Wake phrase detected ({cleaned!r}, conf={conf:.2f}).')
+                            ctrl_rec.Reset()
+                            was_active = True
+                            mode = "busy"
+                            self._enqueue_speech("I'm here. Listening.", gen=self._current_speech_gen())
+                            continue
 
-                            my_gen = self._current_speech_gen()
-                            self._set_state(STATE_PROCESSING, f"Processing: {transcript}")
-                            t_proc0 = time.monotonic()
-                            try:
-                                reply = str(self._get_orchestrator().process(transcript) or "").strip()
-                            except Exception as exc:
-                                reply = f"I encountered an error: {exc}"
-                                self._set_state(STATE_ERROR, reply)
-                            proc_ms = round((time.monotonic() - t_proc0) * 1000.0, 1)
-                            if self._shutdown.is_set() or self._current_speech_gen() != my_gen:
-                                # Superseded by cancel / stop / shutdown while processing!
-                                continue
-                            if not reply:
-                                reply = "I didn't have a response for that."
-                            with self._lock:
-                                self._last_reply = reply
+                        if mode == "listening":
+                            if not speech_started:
+                                threshold = speech_to_text._adaptive_threshold(noise_samples)
+                                if rms_val >= threshold:
+                                    speech_started = True
+                                    captured.extend(pre_roll)
+                                    captured.append(chunk)
+                                    silence_start = None
+                                else:
+                                    noise_samples.append(rms_val)
+                                    pre_roll.append(chunk)
+                            else:
+                                captured.append(chunk)
+                                threshold = speech_to_text._adaptive_threshold(noise_samples)
+                                if rms_val < threshold:
+                                    if silence_start is None:
+                                        silence_start = time.monotonic()
+                                    elif (time.monotonic() - silence_start) >= speech_to_text.SILENCE_DURATION:
+                                        # Utterance complete -> dispatch asynchronously to akari-worker!
+                                        audio_np = np.concatenate(captured)
+                                        _reset_vad()
+                                        session_last_activity = time.monotonic()
+                                        empty_turns = 0
+                                        t_gen = self._current_task_gen()
+                                        try:
+                                            self._cmd_queue.put_nowait((t_gen, audio_np, time.monotonic()))
+                                            was_active = True
+                                            mode = "busy"
+                                            self._set_state(STATE_PROCESSING, "Transcribing spoken command...")
+                                        except _queue.Full:
+                                            pass
+                                        continue
+                                else:
+                                    silence_start = None
 
-                            self._set_state(STATE_SPEAKING, "Speaking response.")
-                            t_tts0 = time.monotonic()
-                            self._speak_if_current(reply, my_gen)
-                            tts_ms = round((time.monotonic() - t_tts0) * 1000.0, 1)
-                            total_ms = round((time.monotonic() - t_turn_start) * 1000.0, 1)
-                            with self._lock:
-                                self._last_latency_ms = {
-                                    "stt_ms": stt_ms,
-                                    "process_ms": proc_ms,
-                                    "tts_ms": tts_ms,
-                                    "total_ms": total_ms,
-                                }
-                            try:
-                                print(
-                                    f"[Latency] stt={stt_ms}ms process={proc_ms}ms tts={tts_ms}ms total={total_ms}ms",
-                                    flush=True,
-                                )
-                            except Exception:
-                                pass
-                            # Drain speaker echo captured while TTS was playing.
-                            while not audio_q.empty():
-                                try:
-                                    audio_q.get_nowait()
-                                except _queue.Empty:
-                                    break
+                            if (time.monotonic() - listen_start) > speech_to_text.LISTEN_TIMEOUT:
+                                _reset_vad()
+                                empty_turns += 1
+                                if empty_turns >= self.max_empty_turns or (time.monotonic() - session_last_activity) >= self.idle_timeout_s:
+                                    with self._lock:
+                                        self._session_active = False
+                                    wake_rec.Reset()
+                                    mode = "standby"
+                                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
 
-                        with self._lock:
-                            self._session_active = False
-                        recognizer.Reset()
-                        self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari"')
             except Exception as exc:
                 with self._lock:
                     self._mic_stream_open = False
@@ -851,6 +1166,11 @@ class VoiceCompanionService:
         self._started_at = time.time()
         self._ipc_thread = threading.Thread(target=self._serve_ipc, name="akari-ipc", daemon=True)
         self._ipc_thread.start()
+        if self._wake_wait_fn is None and self._stt_listen_fn is None:
+            self._tts_thread = threading.Thread(target=self._tts_worker_loop, name="akari-tts", daemon=True)
+            self._tts_thread.start()
+            self._worker_thread = threading.Thread(target=self._cmd_worker_loop, name="akari-worker", daemon=True)
+            self._worker_thread.start()
         self._voice_thread = threading.Thread(target=self._voice_loop, name="akari-voice", daemon=True)
         self._voice_thread.start()
 
@@ -864,7 +1184,7 @@ class VoiceCompanionService:
 
     def stop(self) -> None:
         self._shutdown.set()
-        self._cancel_speech_and_bump_gen()
+        self._cancel_all_and_bump_gens()
         self._wake_stop()
         self._stt_stop()
         if self._server_sock is not None:
@@ -873,11 +1193,18 @@ class VoiceCompanionService:
             except OSError:
                 pass
             self._server_sock = None
-        if self._voice_thread is not None and self._voice_thread is not threading.current_thread():
-            self._voice_thread.join(timeout=1.5)
+        cur = threading.current_thread()
+        for t, t_out in (
+            (self._voice_thread, 1.5),
+            (self._tts_thread, 1.5),
+            (self._worker_thread, 1.0),
+        ):
+            if t is not None and t is not cur:
+                t.join(timeout=t_out)
         with self._lock:
             self._mic_stream_open = False
             self._wake_listener_running = False
+            self._session_active = False
         self._set_state(STATE_STOPPED, "Background voice companion stopped.")
 
 

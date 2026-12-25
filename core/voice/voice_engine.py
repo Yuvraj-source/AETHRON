@@ -91,10 +91,11 @@ _VOICE_CONFIG = {
 }
 
 _current_mode = VoiceMode.STANDARD
-_engine_lock = threading.Lock()   # protects _tts_engine creation
+_engine_lock = threading.Lock()   # protects _tts_engine and _active_proc
 _speak_lock = threading.Lock()    # serializes utterances
 _stop_event = threading.Event()
 _tts_engine = None
+_active_proc: Optional[subprocess.Popen] = None
 
 
 def get_current_voice() -> str:
@@ -114,20 +115,30 @@ def set_voice_mode(mode) -> None:
 
 
 def stop() -> None:
-    """Request cancellation of the current utterance.
+    """Request immediate cancellation of the current utterance.
 
-    Safe to call from another thread. Does not initialize a TTS engine;
-    only an already-created engine is stopped. The next :func:`speak` call
-    clears the request.
+    Safe to call from another thread. Interrupts pyttsx3, active Piper
+    synthesis subprocesses, and active sounddevice playback immediately.
     """
     _stop_event.set()
     with _engine_lock:
         eng = _tts_engine
-        if eng is not None:
-            try:
-                eng.stop()
-            except Exception:
-                pass
+        proc = _active_proc
+    if eng is not None:
+        try:
+            eng.stop()
+        except Exception:
+            pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if _AUDIO_DEPS_AVAILABLE and sd is not None:
+        try:
+            sd.stop()
+        except Exception:
+            pass
 
 
 def _get_tts_engine():
@@ -328,23 +339,48 @@ def speak(text, mode=None) -> bool:
             and VOICE_MODEL.exists()
             and piper_bin is not None
         ):
+            global _active_proc
             try:
                 with tempfile.TemporaryDirectory() as temp_dir:
                     raw_file = Path(temp_dir) / "speech.wav"
 
-                    subprocess.run(
+                    proc = subprocess.Popen(
                         [
                             piper_bin,
                             "--model", str(VOICE_MODEL),
                             "--length_scale", VOICE_LENGTH_SCALE,
                             "--output_file", str(raw_file),
                         ],
-                        input=text.strip(),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
                         text=True,
-                        check=True,
-                        capture_output=True,
-                        timeout=30,
                     )
+                    with _engine_lock:
+                        _active_proc = proc
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.write(text.strip())
+                            proc.stdin.close()
+                        synth_deadline = time.monotonic() + 30.0
+                        while proc.poll() is None:
+                            if _stop_event.is_set() or time.monotonic() > synth_deadline:
+                                try:
+                                    proc.terminate()
+                                    proc.wait(timeout=1.0)
+                                except Exception:
+                                    try:
+                                        proc.kill()
+                                    except Exception:
+                                        pass
+                                return False
+                            time.sleep(0.04)
+                        if _stop_event.is_set() or proc.returncode != 0 or not raw_file.exists():
+                            return False
+                    finally:
+                        with _engine_lock:
+                            if _active_proc is proc:
+                                _active_proc = None
 
                     audio, sample_rate = sf.read(
                         raw_file,
@@ -356,6 +392,9 @@ def speak(text, mode=None) -> bool:
                     except Exception:
                         pass
 
+                    if _stop_event.is_set():
+                        return False
+
                     # Play directly without opening the microphone during TTS
                     # to avoid echo self-interruption and _MIC_LOCK deadlocks.
                     sd.play(audio, sample_rate, blocking=False)
@@ -364,8 +403,9 @@ def speak(text, mode=None) -> bool:
                         if _stop_event.is_set():
                             sd.stop()
                             return False
-                        time.sleep(0.05)
-                    sd.wait()
+                        time.sleep(0.04)
+                    if not _stop_event.is_set():
+                        sd.wait()
                     return not _stop_event.is_set()
             except Exception as exc:
                 print(f"[TTS error] Piper playback failed: {exc}")

@@ -167,6 +167,56 @@ class TestBackgroundVoiceCompanionService(unittest.TestCase):
         for negative in ("a curry", "curry", "carrie", "corey", "i want a curry", "hello world", "[unk]"):
             self.assertFalse(matches_wake_phrase(negative), f"Must NOT wake on {negative!r}")
 
+    def test_concurrent_tts_interrupt_and_stale_speech_suppression(self) -> None:
+        import threading as _th
+        from core.voice.companion_service import _is_likely_echo
+
+        self.assertTrue(_is_likely_echo("stop", "Please stop and wait for me."))
+        self.assertFalse(_is_likely_echo("stop talking", "Please stop talking now."))
+        self.assertFalse(_is_likely_echo("cancel", "Hello there, how can I help?"))
+
+        started = _th.Event()
+        stopped = _th.Event()
+        spoken = []
+
+        def fake_tts(text: str) -> bool:
+            spoken.append(text)
+            started.set()
+            stopped.wait(timeout=3.0)
+            return not stopped.is_set()
+
+        svc = VoiceCompanionService(
+            port=_free_port(),
+            orchestrator=MagicMock(),
+            tts_speak_fn=fake_tts,
+            tts_stop_fn=stopped.set,
+        )
+        tts_thread = _th.Thread(target=svc._tts_worker_loop, daemon=True)
+        tts_thread.start()
+        try:
+            old_gen = svc._current_speech_gen()
+            self.assertTrue(svc._enqueue_speech("Long response that should be interrupted.", gen=old_gen))
+            self.assertTrue(started.wait(timeout=1.5), "TTS worker should start speaking")
+
+            # Enqueue a stale follow-up with the old generation, then interrupt!
+            svc._enqueue_speech("Stale queued response.", gen=old_gen)
+            svc._execute_control_command("stop_speaking", source="test")
+            self.assertTrue(stopped.is_set(), "tts_stop_fn must fire immediately")
+            self.assertTrue(svc._tts_queue.empty(), "Pending speech queue must be cleared")
+            # Stale generation must be rejected from re-enqueuing.
+            self.assertFalse(svc._enqueue_speech("Late LLM reply.", gen=old_gen))
+            self.assertEqual(spoken, ["Long response that should be interrupted."])
+
+            # Cancel bumps both speech_gen and task_gen.
+            t0 = svc._current_task_gen()
+            s0 = svc._current_speech_gen()
+            svc._execute_control_command("cancel", source="test")
+            self.assertGreater(svc._current_task_gen(), t0)
+            self.assertGreater(svc._current_speech_gen(), s0)
+        finally:
+            svc.stop()
+            tts_thread.join(timeout=1.5)
+
 
 if __name__ == "__main__":
     unittest.main()
