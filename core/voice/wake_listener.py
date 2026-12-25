@@ -1,5 +1,6 @@
 import json
 import queue
+import re
 import threading
 from pathlib import Path
 
@@ -19,29 +20,21 @@ MODEL_PATH = BASE_DIR / "core" / "voice" / "models" / "vosk-model"
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 4000
 WAKE_PHRASE = "hey akari"
-# Verified in-vocabulary phonetic aliases for vosk-model (since 'akari' is OOV in
-# vosk-model-small-en-us-0.15 and gets silently stripped from the grammar FST).
+# Strict complete wake phrases ONLY (in exact word order).
+# Never allow standalone "akira"/"akari", "hey", or fuzzy/unrelated words.
 WAKE_ALIASES = (
     "hey akira",
-    "hey a carrie",
-    "hey a carry",
-    "hey a curry",
-    "hey a corey",
-    "hey are carry",
-    "hey ah carry",
-    "hey carrie",
-    "hey carry",
-    "hey carey",
-    "hey curry",
-    "hey corey",
-    "hey kari",
+    "hey akari",
 )
-# Standalone single-word wake phrases ONLY (never activate on generic words like 'curry').
-SINGLE_WAKE_ALIASES = (
-    "akira",
-    "akari",
+# Verified in-vocabulary Vosk grammar entries for vosk-model-small-en-us-0.15.
+# 'akari' is OOV in small-en-us-0.15 and would otherwise be stripped to bare 'hey'.
+VOSK_WAKE_GRAMMAR = (
+    "hey akira",
 )
-MIN_CONFIDENCE = 0.50
+MIN_CONFIDENCE = 0.72
+MIN_WORD_CONFIDENCE = 0.55
+
+_PUNCT_RE = re.compile(r"[^a-z\s]")
 
 _model = None
 _stop_event = threading.Event()
@@ -57,27 +50,43 @@ def _emit_status(on_status, stage: str, detail: str) -> None:
 
 
 def strip_unk_tokens(text: str) -> str:
-    """Remove Vosk ``[unk]`` tokens and normalize whitespace/case."""
-    tokens = [tok for tok in (text or "").lower().split() if tok and tok != "[unk]"]
-    return " ".join(tokens)
+    """Remove Vosk ``[unk]`` tokens, strip punctuation, and normalize whitespace/case."""
+    normalized = _PUNCT_RE.sub(" ", (text or "").lower().replace("[unk]", " "))
+    return " ".join(normalized.split())
 
 
 def matches_wake_phrase(text: str) -> bool:
-    """Return True if ``text`` matches the canonical wake phrase or a verified alias.
+    """Return True ONLY if ``text`` is an exact complete wake phrase in order.
 
-    Strips ``[unk]`` tokens so utterances like ``"hey a curry [unk]"``
-    (e.g. ``"Hey Akari, open YouTube"``) still wake reliably, while rejecting
-    unrelated speech (``"[unk]"`` -> empty string).
+    Accepts: ``"hey akira"`` and ``"hey akari"``.
+    Rejects: single words (``"akira"``, ``"akari"``, ``"hey"``), partial matches,
+    mid-sentence matches, similar-sounding unrelated words, ordinary speech,
+    and silence / ``"[unk]"``.
     """
     cleaned = strip_unk_tokens(text)
     if not cleaned:
         return False
-    if cleaned == WAKE_PHRASE or cleaned in WAKE_ALIASES:
-        return True
-    if cleaned in SINGLE_WAKE_ALIASES:
-        return True
-    padded = f" {cleaned} "
-    return any(f" {alias} " in padded for alias in (WAKE_PHRASE,) + WAKE_ALIASES)
+    return cleaned in WAKE_ALIASES
+
+
+def is_confident_wake_result(result: dict) -> bool:
+    """Validate Vosk JSON result against strict phrase, word order, and confidence rules."""
+    raw_text = (result or {}).get("text", "")
+    # Reject any utterance containing [unk] mixed with a wake phrase if extra words exist.
+    cleaned = strip_unk_tokens(raw_text)
+    if cleaned not in WAKE_ALIASES:
+        return False
+    words = [w for w in (result or {}).get("result", []) if w.get("word") != "[unk]"]
+    expected_words = cleaned.split()
+    if len(words) != len(expected_words):
+        return False
+    if [str(w.get("word", "")).lower() for w in words] != expected_words:
+        return False
+    confs = [float(w.get("conf", 0.0)) for w in words]
+    if any(c < MIN_WORD_CONFIDENCE for c in confs):
+        return False
+    avg_conf = sum(confs) / len(confs)
+    return avg_conf >= MIN_CONFIDENCE
 
 
 def stop() -> None:
@@ -106,9 +115,9 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False, on_status=None):
         _emit_status(on_status, "loading", f"Loading wake detection model from {MODEL_PATH.name}...")
         _model = Model(str(MODEL_PATH))
 
-    # Include verified in-vocabulary phonetic aliases plus [unk] so unrelated
-    # speech does not force-match the wake phrase and zero OOV warnings occur.
-    grammar = list(WAKE_ALIASES) + ["[unk]"]
+    # Strict verified in-vocabulary wake phrase plus [unk] so unrelated speech
+    # is discarded and no OOV word can collapse to bare "hey".
+    grammar = list(VOSK_WAKE_GRAMMAR) + ["[unk]"]
     recognizer = KaldiRecognizer(
         _model,
         SAMPLE_RATE,
@@ -128,7 +137,7 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False, on_status=None):
             except queue.Empty:
                 pass
 
-    _emit_status(on_status, "standby", 'AKARI STANDBY | Say "Hey Akari"')
+    _emit_status(on_status, "standby", 'AKIRA STANDBY | Say "Hey Akira"')
 
     with open_input_stream(
         samplerate=SAMPLE_RATE,
@@ -147,27 +156,26 @@ def wait_for_wake_word(*, return_trailing_audio: bool = False, on_status=None):
                 continue
 
             result = json.loads(recognizer.Result())
-            heard = " ".join(result.get("text", "").lower().split())
-            if not heard or heard == "[unk]":
+            heard = strip_unk_tokens(result.get("text", ""))
+            if not heard:
                 continue
 
-            words = result.get("result", [])
+            words = [w for w in result.get("result", []) if w.get("word") != "[unk]"]
             confidence = (
-                sum(word.get("conf", 0) for word in words) / len(words)
-                if words else 0
+                sum(float(word.get("conf", 0.0)) for word in words) / len(words)
+                if words else 0.0
             )
             _emit_status(on_status, "heard", f"heard={heard!r} conf={confidence:.2f}")
 
             if not matches_wake_phrase(heard):
                 continue
 
-            if confidence < MIN_CONFIDENCE:
-                _emit_status(on_status, "rejected", f"low confidence ({confidence:.2f} < {MIN_CONFIDENCE:.2f})")
+            if not is_confident_wake_result(result):
+                _emit_status(on_status, "rejected", f"low confidence/incomplete ({confidence:.2f} < {MIN_CONFIDENCE:.2f})")
                 continue
 
-            _emit_status(on_status, "activated", f">>> AKARI ACTIVATED (matched {heard!r}, conf={confidence:.2f}) <<<")
+            _emit_status(on_status, "activated", f">>> AKIRA ACTIVATED (matched {heard!r}, conf={confidence:.2f}) <<<")
             if return_trailing_audio:
-                # Drain any audio buffered immediately after the wake phrase.
                 trailing = []
                 while True:
                     try:

@@ -139,7 +139,7 @@ class TestBackgroundVoiceCompanionService(unittest.TestCase):
         self.assertTrue(svc.start(block=False))
         try:
             deadline = time.time() + 4.0
-            while time.time() < deadline and len(processed) < 2:
+            while time.time() < deadline and len(spoken) < 3:
                 time.sleep(0.05)
             self.assertEqual(processed, ["Open YouTube", "What time is it?"])
             self.assertIn("I'm here. Listening.", spoken)
@@ -159,13 +159,42 @@ class TestBackgroundVoiceCompanionService(unittest.TestCase):
             self.assertFalse(loaded.keep_voice_service_running)
             self.assertFalse(loaded.mic_enabled)
 
-    def test_wake_phrase_rejects_bare_a_curry_and_generic_speech(self) -> None:
-        from core.voice.wake_listener import matches_wake_phrase
+    def test_wake_phrase_strict_complete_phrase_only(self) -> None:
+        from core.voice.wake_listener import is_confident_wake_result, matches_wake_phrase
 
-        for positive in ("hey akari", "hey akira", "akari", "akira", "hey a corey", "hey a curry"):
+        for positive in ("hey akira", "Hey Akira", "hey akari", "Hey Akari", "hey akira!"):
             self.assertTrue(matches_wake_phrase(positive), f"Should wake on {positive!r}")
-        for negative in ("a curry", "curry", "carrie", "corey", "i want a curry", "hello world", "[unk]"):
+        for negative in (
+            "akira", "akari", "hey", "hi akira", "akira hey",
+            "hey carry", "hey curry", "hey carrie", "hey corey",
+            "hey a curry", "hey a carrie", "a curry", "curry",
+            "carrie", "corey", "i want a curry", "hello world",
+            "so hey akira open youtube", "hey akira open youtube",
+            "[unk]", "", "   ",
+        ):
             self.assertFalse(matches_wake_phrase(negative), f"Must NOT wake on {negative!r}")
+
+        # Confidence & word-order checks
+        self.assertTrue(is_confident_wake_result({
+            "text": "hey akira",
+            "result": [{"word": "hey", "conf": 0.91}, {"word": "akira", "conf": 0.88}],
+        }))
+        self.assertFalse(is_confident_wake_result({
+            "text": "hey akira",
+            "result": [{"word": "hey", "conf": 0.60}, {"word": "akira", "conf": 0.60}],
+        }))
+        self.assertFalse(is_confident_wake_result({
+            "text": "hey akira",
+            "result": [{"word": "hey", "conf": 0.95}, {"word": "akira", "conf": 0.40}],
+        }))
+        self.assertFalse(is_confident_wake_result({
+            "text": "akira hey",
+            "result": [{"word": "akira", "conf": 0.95}, {"word": "hey", "conf": 0.95}],
+        }))
+        self.assertFalse(is_confident_wake_result({
+            "text": "hey",
+            "result": [{"word": "hey", "conf": 0.99}],
+        }))
 
     def test_concurrent_tts_interrupt_and_stale_speech_suppression(self) -> None:
         import threading as _th

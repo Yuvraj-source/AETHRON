@@ -249,11 +249,13 @@ class TestPhase1016AkariIdentity(unittest.TestCase):
         from core.voice.wake_listener import WAKE_ALIASES, matches_wake_phrase
         from desktop.controller import DesktopController
 
+        self.assertTrue(matches_wake_phrase("hey akira"))
         self.assertTrue(matches_wake_phrase("hey akari"))
-        self.assertTrue(matches_wake_phrase("Hey A Carrie"))
-        self.assertTrue(matches_wake_phrase("hey carry"))
+        self.assertFalse(matches_wake_phrase("akira"))
+        self.assertFalse(matches_wake_phrase("akari"))
+        self.assertFalse(matches_wake_phrase("hey carry"))
         self.assertFalse(matches_wake_phrase("hello world"))
-        self.assertGreaterEqual(len(WAKE_ALIASES), 5)
+        self.assertGreaterEqual(len(WAKE_ALIASES), 2)
 
         called = {"wake": 0, "stt_init": None, "proc": None}
 

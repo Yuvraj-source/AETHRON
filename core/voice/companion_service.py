@@ -60,27 +60,16 @@ _CTRL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Verified in-vocabulary Vosk control phrases for continuous low-latency interruption
-# while Akari is speaking, processing, executing, or listening.
+# Strict multi-word in-vocabulary Vosk control phrases for active-speech /
+# active-session interruption ONLY (never run in dormant standby).
 CONTROL_GRAMMAR_PHRASES = (
-    "stop",
     "stop talking",
     "stop speaking",
     "be quiet",
-    "quiet",
-    "silence",
-    "hush",
-    "shut up",
-    "cancel",
     "cancel that",
-    "interrupt",
-    "abort",
-    "never mind",
     "shut down",
     "shutdown",
-    "exit",
     "exit akira",
-    "quit",
     "turn off",
     "power off",
     "stop listening",
@@ -90,13 +79,10 @@ CONTROL_GRAMMAR_PHRASES = (
     "hey akira cancel",
     "hey akira shut down",
     "hey akira stop talking",
-    "hey a curry stop",
-    "hey a curry cancel",
-    "hey a curry shut down",
-    "hey a curry stop talking",
-    "hey a carrie shut down",
 )
-CTRL_MIN_CONFIDENCE = 0.60
+CTRL_MIN_CONFIDENCE = 0.70
+ECHO_GUARD_SECONDS = 0.35
+WORKER_TIMEOUT_SECONDS = 90.0
 
 
 def _is_likely_echo(heard_text: str, speaking_text: str) -> bool:
@@ -128,13 +114,14 @@ def classify_control_command(text: str) -> Optional[str]:
     if not cleaned:
         return None
 
-    # Handle explicit shutdown/exit phrases + confirmed Whisper homophones of "shut down" with wake word.
+    # Exact explicit shutdown/exit phrases only (no fuzzy homophones).
     if cleaned in (
         "shut down", "shutdown", "shutdown service", "shut down service",
         "shut down now", "shutdown now", "exit akari", "exit akira",
-        "exit aethron", "quit akari", "quit aethron", "turn off akari",
-        "turn off aethron", "power off",
-    ) or (("akari" in raw or "akira" in raw) and any(h in raw for h in ("shaddam", "shot down", "shut town", "shut down", "shutdown"))):
+        "exit aethron", "quit akari", "quit akira", "quit aethron",
+        "turn off akari", "turn off akira", "turn off aethron",
+        "turn off", "power off",
+    ):
         return "shutdown"
 
     if cleaned in (
@@ -220,6 +207,8 @@ class VoiceCompanionService:
         self._speech_gen: int = 0
         self._task_gen: int = 0
         self._speaking_text: str = ""
+        self._echo_guard_until: float = 0.0
+        self._mode: str = "standby"
         self._tts_active = threading.Event()
         self._worker_active = threading.Event()
         self._tts_queue: "queue.Queue[Tuple[int, str, Optional[Dict[str, float]]]]" = queue.Queue(maxsize=4)
@@ -292,6 +281,9 @@ class VoiceCompanionService:
                 "wake_listener_running": self._wake_listener_running,
                 "wake_active": self._mic_enabled.is_set() and not self._shutdown.is_set(),
                 "session_active": self._session_active,
+                "mode": self._mode,
+                "tts_active": self._tts_active.is_set(),
+                "worker_active": self._worker_active.is_set(),
                 "last_wake_at": self._last_wake_at,
                 "last_wake_phrase": self._last_wake_phrase,
                 "last_rms": round(self._last_rms, 5),
@@ -469,6 +461,7 @@ class VoiceCompanionService:
                 tts_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 with self._lock:
                     self._speaking_text = ""
+                    self._echo_guard_until = time.monotonic() + ECHO_GUARD_SECONDS
                     if latency_info is not None:
                         info = dict(latency_info)
                         info["tts_ms"] = tts_ms
@@ -787,7 +780,8 @@ class VoiceCompanionService:
             MIN_CONFIDENCE,
             MODEL_PATH,
             SAMPLE_RATE,
-            WAKE_ALIASES,
+            VOSK_WAKE_GRAMMAR,
+            is_confident_wake_result,
             matches_wake_phrase,
             strip_unk_tokens,
         )
@@ -800,7 +794,9 @@ class VoiceCompanionService:
             return
 
         vosk_model = Model(str(MODEL_PATH))
-        wake_grammar = json.dumps(list(WAKE_ALIASES) + ["[unk]"])
+        # Strict verified in-vocabulary wake grammar ONLY (never bare single words
+        # or OOV words that collapse to "hey").
+        wake_grammar = json.dumps(list(VOSK_WAKE_GRAMMAR) + ["[unk]"])
         ctrl_grammar = json.dumps(list(CONTROL_GRAMMAR_PHRASES) + ["[unk]"])
 
         while not self._shutdown.is_set():
@@ -853,11 +849,17 @@ class VoiceCompanionService:
                     ctrl_rec = KaldiRecognizer(vosk_model, SAMPLE_RATE, ctrl_grammar)
                     ctrl_rec.SetWords(True)
 
-                    # Lightweight non-blocking state machine: "standby" | "listening" | "busy"
+                    # Strict non-blocking single-command state machine:
+                    # "standby" | "ack" | "listening" | "busy"
                     mode = "standby"
-                    session_last_activity = time.monotonic()
-                    empty_turns = 0
+                    busy_since = time.monotonic()
                     was_active = False
+
+                    def _set_mode(new_mode: str) -> None:
+                        nonlocal mode
+                        mode = new_mode
+                        with self._lock:
+                            self._mode = new_mode
 
                     # Chunk-by-chunk VAD endpointing buffers for "listening" mode
                     captured: List[Any] = []
@@ -876,6 +878,17 @@ class VoiceCompanionService:
                         silence_start = None
                         listen_start = time.monotonic()
 
+                    def _enter_standby(detail: str = 'AKIRA STANDBY (dormant) | Say "Hey Akira"') -> None:
+                        nonlocal was_active
+                        was_active = False
+                        _reset_vad()
+                        wake_rec.Reset()
+                        ctrl_rec.Reset()
+                        with self._lock:
+                            self._session_active = False
+                        _set_mode("standby")
+                        self._set_state(STATE_STANDBY, detail)
+
                     def _check_control(raw_bytes: bytes) -> Optional[str]:
                         if not ctrl_rec.AcceptWaveform(raw_bytes):
                             return None
@@ -885,7 +898,7 @@ class VoiceCompanionService:
                         if not cleaned:
                             return None
                         words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
-                        conf = sum(w.get("conf", 0) for w in words) / len(words) if words else 0.0
+                        conf = sum(float(w.get("conf", 0.0)) for w in words) / len(words) if words else 0.0
                         ctrl_kind = classify_control_command(cleaned)
                         if not ctrl_kind:
                             return None
@@ -898,11 +911,27 @@ class VoiceCompanionService:
                         print(f"[Control:heard] {cleaned!r} -> {ctrl_kind} (conf={conf:.2f})", flush=True)
                         return ctrl_kind
 
-                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
+                    _enter_standby()
 
                     while not self._shutdown.is_set() and self._mic_enabled.is_set():
-                        # Transition from busy -> listening or standby once worker & TTS are both idle.
-                        if mode == "busy":
+                        now = time.monotonic()
+                        in_echo_guard = self._tts_active.is_set() or (now < self._echo_guard_until)
+
+                        # Transition ack -> listening once wake ack finishes AND echo tail drains.
+                        if mode == "ack":
+                            ack_busy = self._tts_active.is_set() or not self._tts_queue.empty()
+                            if ack_busy:
+                                was_active = True
+                            elif not in_echo_guard:
+                                was_active = False
+                                ctrl_rec.Reset()
+                                _reset_vad()
+                                _set_mode("listening")
+                                self._set_state(STATE_LISTENING, "Listening for one command...")
+
+                        # Transition busy -> standby once worker & TTS finish AND echo tail drains.
+                        # Never loop spontaneously back into active listening after a response.
+                        elif mode == "busy":
                             is_busy = (
                                 self._worker_active.is_set()
                                 or self._tts_active.is_set()
@@ -911,30 +940,22 @@ class VoiceCompanionService:
                             )
                             if is_busy:
                                 was_active = True
-                            elif was_active:
-                                was_active = False
-                                ctrl_rec.Reset()
                                 if (
-                                    self._session_active
-                                    and empty_turns < self.max_empty_turns
-                                    and (time.monotonic() - session_last_activity) < self.idle_timeout_s
+                                    not self._tts_active.is_set()
+                                    and (now - busy_since) > WORKER_TIMEOUT_SECONDS
                                 ):
-                                    _reset_vad()
-                                    mode = "listening"
-                                    self._set_state(STATE_LISTENING, "Listening for command...")
-                                else:
-                                    with self._lock:
-                                        self._session_active = False
-                                    wake_rec.Reset()
-                                    mode = "standby"
-                                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
+                                    print(f"[Companion:watchdog] Worker exceeded {WORKER_TIMEOUT_SECONDS}s — resetting to standby.", flush=True)
+                                    self._cancel_all_and_bump_gens()
+                                    _enter_standby("Worker timed out — returned to standby.")
+                            elif was_active and not in_echo_guard:
+                                _enter_standby()
 
                         try:
                             raw = audio_q.get(timeout=0.1)
                         except _queue.Empty:
                             continue
 
-                        # Track lightweight live RMS level continuously (even during TTS!).
+                        # Track lightweight live RMS level continuously.
                         chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                         if chunk.size == 0:
                             continue
@@ -943,101 +964,85 @@ class VoiceCompanionService:
                             self._last_rms = rms_val
                             self._frames_processed += 1
 
-                        # 1) Always check urgent control phrases during busy/listening/standby.
-                        ctrl_cmd = _check_control(raw)
-                        if ctrl_cmd is not None:
-                            self._execute_control_command(ctrl_cmd, source="voice_interrupt")
-                            ctrl_rec.Reset()
-                            wake_rec.Reset()
-                            was_active = False
-                            if ctrl_cmd in ("shutdown", "mute"):
-                                break
-                            if ctrl_cmd == "stop_speaking" and self._session_active:
-                                session_last_activity = time.monotonic()
-                                _reset_vad()
-                                mode = "listening"
-                            else:
-                                with self._lock:
-                                    self._session_active = False
-                                mode = "standby"
-                            continue
-
-                        # 2) Mode-specific audio handling (non-blocking!).
+                        # 1) DORMANT STANDBY: strict wake-word check ONLY.
+                        # Never run ctrl_rec, VAD, STT, LLM, or TTS while dormant.
                         if mode == "standby":
+                            if in_echo_guard:
+                                continue
                             if not wake_rec.AcceptWaveform(raw):
                                 continue
                             res = json.loads(wake_rec.Result())
-                            raw_heard = " ".join(res.get("text", "").lower().split())
-                            cleaned = strip_unk_tokens(raw_heard)
+                            cleaned = strip_unk_tokens(res.get("text", ""))
                             if not cleaned:
                                 continue
                             words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
-                            conf = sum(w.get("conf", 0) for w in words) / len(words) if words else 0.0
-                            print(f"[Wake:heard] raw={raw_heard!r} cleaned={cleaned!r} conf={conf:.2f}", flush=True)
-                            if not matches_wake_phrase(raw_heard):
-                                continue
-                            if conf < MIN_CONFIDENCE:
-                                print(f"[Wake:rejected] low confidence ({conf:.2f} < {MIN_CONFIDENCE:.2f})", flush=True)
+                            conf = sum(float(w.get("conf", 0.0)) for w in words) / len(words) if words else 0.0
+                            print(f"[Wake:heard] cleaned={cleaned!r} conf={conf:.2f}", flush=True)
+                            if not matches_wake_phrase(cleaned) or not is_confident_wake_result(res):
+                                print(f"[Wake:rejected] strict check failed ({cleaned!r}, conf={conf:.2f})", flush=True)
                                 continue
 
-                            # Wake detected! Queue ack asynchronously so mic stays LIVE during ack too!
+                            # Strict wake phrase accepted -> one-command session!
                             with self._lock:
                                 self._session_active = True
                                 self._last_wake_at = datetime.now().strftime("%H:%M:%S")
                                 self._last_wake_phrase = cleaned
-                            empty_turns = 0
-                            session_last_activity = time.monotonic()
                             self._set_state(STATE_WAKE_DETECTED, f'Wake phrase detected ({cleaned!r}, conf={conf:.2f}).')
                             ctrl_rec.Reset()
+                            wake_rec.Reset()
                             was_active = True
-                            mode = "busy"
-                            self._enqueue_speech("I'm here. Listening.", gen=self._current_speech_gen())
+                            _set_mode("ack")
+                            self._enqueue_speech("Listening.", gen=self._current_speech_gen())
                             continue
 
-                        if mode == "listening":
-                            if not speech_started:
-                                threshold = speech_to_text._adaptive_threshold(noise_samples)
-                                if rms_val >= threshold:
-                                    speech_started = True
-                                    captured.extend(pre_roll)
-                                    captured.append(chunk)
-                                    silence_start = None
-                                else:
-                                    noise_samples.append(rms_val)
-                                    pre_roll.append(chunk)
-                            else:
-                                captured.append(chunk)
-                                threshold = speech_to_text._adaptive_threshold(noise_samples)
-                                if rms_val < threshold:
-                                    if silence_start is None:
-                                        silence_start = time.monotonic()
-                                    elif (time.monotonic() - silence_start) >= speech_to_text.SILENCE_DURATION:
-                                        # Utterance complete -> dispatch asynchronously to akari-worker!
-                                        audio_np = np.concatenate(captured)
-                                        _reset_vad()
-                                        session_last_activity = time.monotonic()
-                                        empty_turns = 0
-                                        t_gen = self._current_task_gen()
-                                        try:
-                                            self._cmd_queue.put_nowait((t_gen, audio_np, time.monotonic()))
-                                            was_active = True
-                                            mode = "busy"
-                                            self._set_state(STATE_PROCESSING, "Transcribing spoken command...")
-                                        except _queue.Full:
-                                            pass
-                                        continue
-                                else:
-                                    silence_start = None
+                        # 2) ACTIVE SESSION (ack / listening / busy): check strict multi-word control commands.
+                        ctrl_cmd = _check_control(raw)
+                        if ctrl_cmd is not None:
+                            self._execute_control_command(ctrl_cmd, source="voice_interrupt")
+                            if ctrl_cmd in ("shutdown", "mute"):
+                                break
+                            _enter_standby("Returned to standby after control command.")
+                            continue
 
-                            if (time.monotonic() - listen_start) > speech_to_text.LISTEN_TIMEOUT:
-                                _reset_vad()
-                                empty_turns += 1
-                                if empty_turns >= self.max_empty_turns or (time.monotonic() - session_last_activity) >= self.idle_timeout_s:
-                                    with self._lock:
-                                        self._session_active = False
-                                    wake_rec.Reset()
-                                    mode = "standby"
-                                    self._set_state(STATE_STANDBY, 'AKARI STANDBY (persistent stream OPEN) | Say "Hey Akari" / "Hey Akira"')
+                        # During ack or active TTS / echo tail, NEVER run VAD command capture.
+                        if mode != "listening" or in_echo_guard:
+                            continue
+
+                        # 3) LISTENING: capture one spoken command via adaptive VAD.
+                        if not speech_started:
+                            threshold = speech_to_text._adaptive_threshold(noise_samples)
+                            if rms_val >= threshold:
+                                speech_started = True
+                                captured.extend(pre_roll)
+                                captured.append(chunk)
+                                silence_start = None
+                            else:
+                                noise_samples.append(rms_val)
+                                pre_roll.append(chunk)
+                        else:
+                            captured.append(chunk)
+                            threshold = speech_to_text._adaptive_threshold(noise_samples)
+                            if rms_val < threshold:
+                                if silence_start is None:
+                                    silence_start = time.monotonic()
+                                elif (time.monotonic() - silence_start) >= speech_to_text.SILENCE_DURATION:
+                                    audio_np = np.concatenate(captured)
+                                    _reset_vad()
+                                    t_gen = self._current_task_gen()
+                                    try:
+                                        self._cmd_queue.put_nowait((t_gen, audio_np, time.monotonic()))
+                                        was_active = True
+                                        busy_since = time.monotonic()
+                                        _set_mode("busy")
+                                        self._set_state(STATE_PROCESSING, "Transcribing spoken command...")
+                                    except _queue.Full:
+                                        _enter_standby("Command queue busy — returned to standby.")
+                                    continue
+                            else:
+                                silence_start = None
+
+                        if (time.monotonic() - listen_start) > speech_to_text.LISTEN_TIMEOUT:
+                            _enter_standby("No command heard — returned to standby.")
 
             except Exception as exc:
                 with self._lock:

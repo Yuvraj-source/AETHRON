@@ -29,7 +29,7 @@ class DesktopSettings:
     voice_mode: str = "standard"
     accent_theme: str = "sakura_light"
     auto_refresh_missions: bool = True
-    keep_voice_service_running: bool = True
+    keep_voice_service_running: bool = False
     mic_enabled: bool = True
 
     def sanitize(self) -> "DesktopSettings":
@@ -65,7 +65,7 @@ def load_settings(path: Optional[Path] = None) -> DesktopSettings:
             voice_mode=str(raw.get("voice_mode", "standard")),
             accent_theme=str(raw.get("accent_theme", "sakura_light")),
             auto_refresh_missions=bool(raw.get("auto_refresh_missions", True)),
-            keep_voice_service_running=bool(raw.get("keep_voice_service_running", True)),
+            keep_voice_service_running=bool(raw.get("keep_voice_service_running", False)),
             mic_enabled=bool(raw.get("mic_enabled", True)),
         )
         return settings.sanitize()
