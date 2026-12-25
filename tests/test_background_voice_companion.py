@@ -274,6 +274,99 @@ class TestBackgroundVoiceCompanionService(unittest.TestCase):
             "session_timeout",
         )
 
+    def test_false_voice_interrupt_controls_rejected(self) -> None:
+        from core.voice.companion_service import (
+            CONTROL_GRAMMAR_PHRASES,
+            classify_control_command,
+            is_confident_control_result,
+        )
+
+        # Bare generic phrases MUST NOT be in continuous Vosk interrupt grammar.
+        for banned in ("mute microphone", "mute mic", "shut down", "shutdown", "turn off", "power off", "stop listening"):
+            self.assertNotIn(banned, CONTROL_GRAMMAR_PHRASES)
+
+        # Generic bare "turn off" / "power off" rejected by classifier too.
+        self.assertIsNone(classify_control_command("turn off"))
+        self.assertIsNone(classify_control_command("power off"))
+        # Explicit STT commands still work.
+        self.assertEqual(classify_control_command("mute microphone"), "mute")
+        self.assertEqual(classify_control_command("Akira shut down"), "shutdown")
+
+        # [unk]-mixed unrelated speech or TTS echo must NEVER trigger control actions.
+        self.assertIsNone(is_confident_control_result({
+            "text": "[unk] mute microphone [unk]",
+            "result": [
+                {"word": "[unk]", "conf": 0.99},
+                {"word": "mute", "conf": 0.99},
+                {"word": "microphone", "conf": 0.99},
+                {"word": "[unk]", "conf": 0.99},
+            ],
+        }))
+        self.assertIsNone(is_confident_control_result({
+            "text": "hey akira shut down [unk]",
+            "result": [
+                {"word": "hey", "conf": 0.99},
+                {"word": "akira", "conf": 0.99},
+                {"word": "shut", "conf": 0.99},
+                {"word": "down", "conf": 0.99},
+                {"word": "[unk]", "conf": 0.99},
+            ],
+        }))
+
+        # Partial phrases rejected.
+        self.assertIsNone(is_confident_control_result({
+            "text": "akira",
+            "result": [{"word": "akira", "conf": 1.0}],
+        }))
+        self.assertIsNone(is_confident_control_result({
+            "text": "hey akira",
+            "result": [{"word": "hey", "conf": 1.0}, {"word": "akira", "conf": 1.0}],
+        }))
+
+        # Low-confidence detections rejected.
+        self.assertIsNone(is_confident_control_result({
+            "text": "akira shut down",
+            "result": [
+                {"word": "akira", "conf": 0.80},
+                {"word": "shut", "conf": 0.78},
+                {"word": "down", "conf": 0.80},
+            ],
+        }))
+        self.assertIsNone(is_confident_control_result({
+            "text": "hey akira stop talking",
+            "result": [
+                {"word": "hey", "conf": 0.98},
+                {"word": "akira", "conf": 0.98},
+                {"word": "stop", "conf": 0.60},
+                {"word": "talking", "conf": 0.98},
+            ],
+        }))
+
+        # Exact intended high-confidence wake-prefixed control phrases succeed.
+        self.assertEqual(
+            is_confident_control_result({
+                "text": "akira shut down",
+                "result": [
+                    {"word": "akira", "conf": 0.96},
+                    {"word": "shut", "conf": 0.94},
+                    {"word": "down", "conf": 0.95},
+                ],
+            }),
+            "shutdown",
+        )
+        self.assertEqual(
+            is_confident_control_result({
+                "text": "hey akira stop talking",
+                "result": [
+                    {"word": "hey", "conf": 0.95},
+                    {"word": "akira", "conf": 0.96},
+                    {"word": "stop", "conf": 0.92},
+                    {"word": "talking", "conf": 0.94},
+                ],
+            }),
+            "stop_speaking",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

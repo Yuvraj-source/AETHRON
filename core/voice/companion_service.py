@@ -60,21 +60,12 @@ _CTRL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Strict multi-word in-vocabulary Vosk control phrases for active-speech /
-# active-session interruption ONLY (never run in dormant standby).
+# Strict wake-prefixed, in-vocabulary Vosk control phrases for active TTS/busy
+# interruption ONLY. Bare "mute mic", "turn off", "power off", and "shut down"
+# are intentionally excluded from continuous Vosk recognition to prevent false
+# mute/shutdown triggers from ordinary speech or TTS echo; those commands route
+# through full Whisper STT during listening mode.
 CONTROL_GRAMMAR_PHRASES = (
-    "stop talking",
-    "stop speaking",
-    "be quiet",
-    "cancel that",
-    "shut down",
-    "shutdown",
-    "exit akira",
-    "turn off",
-    "power off",
-    "stop listening",
-    "mute microphone",
-    "mute mic",
     "akira shut down",
     "akira stop talking",
     "akira cancel",
@@ -84,13 +75,42 @@ CONTROL_GRAMMAR_PHRASES = (
     "hey akira shut down",
     "hey akira stop talking",
 )
-CTRL_MIN_CONFIDENCE = 0.70
+CTRL_MIN_CONFIDENCE = 0.85
+CTRL_MIN_WORD_CONFIDENCE = 0.75
 ECHO_GUARD_SECONDS = 0.35
 WORKER_TIMEOUT_SECONDS = 90.0
 
 # Single source of truth for Akira voice session timeouts:
 COMMAND_WAIT_TIMEOUT_S = 30.0       # Wait up to 30s for the first command after "Hey Akira"
 SESSION_IDLE_TIMEOUT_S = 1800.0     # Keep follow-up session alive up to 30 minutes of inactivity/lifetime
+
+
+def is_confident_control_result(result: dict) -> Optional[str]:
+    """Strictly validate a Vosk control grammar result before executing any interrupt.
+
+    Rejects:
+    - Any utterance containing ``[unk]`` (mixed with unrelated speech or TTS echo).
+    - Any phrase not exactly matching ``CONTROL_GRAMMAR_PHRASES``.
+    - Partial matches, wrong word order, or extra words.
+    - Low per-word confidence (< ``CTRL_MIN_WORD_CONFIDENCE``) or average (< ``CTRL_MIN_CONFIDENCE``).
+    """
+    raw_text = " ".join(str((result or {}).get("text", "")).lower().split())
+    if not raw_text or "[unk]" in raw_text:
+        return None
+    if raw_text not in CONTROL_GRAMMAR_PHRASES:
+        return None
+    words = (result or {}).get("result", [])
+    expected_words = raw_text.split()
+    if len(words) != len(expected_words):
+        return None
+    if [str(w.get("word", "")).lower() for w in words] != expected_words:
+        return None
+    confs = [float(w.get("conf", 0.0)) for w in words]
+    if any(c < CTRL_MIN_WORD_CONFIDENCE for c in confs):
+        return None
+    if (sum(confs) / len(confs)) < CTRL_MIN_CONFIDENCE:
+        return None
+    return classify_control_command(raw_text)
 
 
 def _is_likely_echo(heard_text: str, speaking_text: str) -> bool:
@@ -122,13 +142,12 @@ def classify_control_command(text: str) -> Optional[str]:
     if not cleaned:
         return None
 
-    # Exact explicit shutdown/exit phrases only (no fuzzy homophones).
+    # Exact explicit shutdown/exit phrases only (no bare "turn off" / "power off" / fuzzy homophones).
     if cleaned in (
         "shut down", "shutdown", "shutdown service", "shut down service",
         "shut down now", "shutdown now", "exit akari", "exit akira",
         "exit aethron", "quit akari", "quit akira", "quit aethron",
         "turn off akari", "turn off akira", "turn off aethron",
-        "turn off", "power off",
     ):
         return "shutdown"
 
@@ -936,22 +955,18 @@ class VoiceCompanionService:
                         if not ctrl_rec.AcceptWaveform(raw_bytes):
                             return None
                         res = json.loads(ctrl_rec.Result())
-                        raw_heard = " ".join(res.get("text", "").lower().split())
-                        cleaned = strip_unk_tokens(raw_heard)
-                        if not cleaned:
-                            return None
-                        words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
-                        conf = sum(float(w.get("conf", 0.0)) for w in words) / len(words) if words else 0.0
-                        ctrl_kind = classify_control_command(cleaned)
+                        ctrl_kind = is_confident_control_result(res)
+                        raw_heard = " ".join(str(res.get("text", "")).lower().split())
                         if not ctrl_kind:
+                            if raw_heard and raw_heard != "[unk]":
+                                print(f"[Control:rejected] {raw_heard!r}", flush=True)
                             return None
-                        if conf < CTRL_MIN_CONFIDENCE:
-                            print(f"[Control:rejected] {cleaned!r} conf={conf:.2f} < {CTRL_MIN_CONFIDENCE:.2f}", flush=True)
+                        if self._tts_active.is_set() and _is_likely_echo(raw_heard, self._speaking_text):
+                            print(f"[Control:echo_ignored] {raw_heard!r} appears in active TTS text", flush=True)
                             return None
-                        if self._tts_active.is_set() and _is_likely_echo(cleaned, self._speaking_text):
-                            print(f"[Control:echo_ignored] {cleaned!r} appears in active TTS text", flush=True)
-                            return None
-                        print(f"[Control:heard] {cleaned!r} -> {ctrl_kind} (conf={conf:.2f})", flush=True)
+                        words = res.get("result", [])
+                        conf = sum(float(w.get("conf", 0.0)) for w in words) / len(words) if words else 0.0
+                        print(f"[Control:heard] {raw_heard!r} -> {ctrl_kind} (conf={conf:.2f})", flush=True)
                         return ctrl_kind
 
                     _enter_standby()
@@ -1081,16 +1096,20 @@ class VoiceCompanionService:
                             self._enqueue_speech("Listening.", gen=self._current_speech_gen())
                             continue
 
-                        # 2) ACTIVE SESSION (ack / listening / busy): check strict multi-word control commands.
-                        ctrl_cmd = _check_control(raw)
-                        if ctrl_cmd is not None:
-                            self._execute_control_command(ctrl_cmd, source="voice_interrupt")
-                            if ctrl_cmd in ("shutdown", "mute"):
-                                break
-                            _enter_standby("Returned to standby after control command.")
+                        # 2) ACTIVE TTS/BUSY INTERRUPT: only check strict wake-prefixed control phrases
+                        # during ack/busy. During listening, normal Whisper STT handles ALL commands
+                        # (including mute/shutdown) cleanly without forced-choice Vosk false triggers.
+                        if mode in ("ack", "busy"):
+                            ctrl_cmd = _check_control(raw)
+                            if ctrl_cmd is not None:
+                                self._execute_control_command(ctrl_cmd, source="voice_interrupt")
+                                if ctrl_cmd in ("shutdown", "mute"):
+                                    break
+                                _enter_standby("Returned to standby after control command.")
+                                continue
                             continue
 
-                        # During ack or active TTS / echo tail, NEVER run VAD command capture.
+                        # During echo tail, NEVER run VAD command capture.
                         if mode != "listening" or in_echo_guard:
                             continue
 
