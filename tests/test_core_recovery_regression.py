@@ -352,6 +352,67 @@ class TestCoreRecoveryRegression(unittest.TestCase):
         self.assertFalse(res_fail.verified)
         self.assertIn("Access denied", res_fail.error)
 
+    def test_all_eight_live_commands_route_and_docx_creation_verifies(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from core.testing.safe_task_tools import verify_docx_container
+
+        prov = MagicMock()
+        orch = AethronOrchestrator(provider=prov)
+        ok_browser = WindowsActionResult(
+            action_kind="open_browser", target="https://www.youtube.com",
+            status="process_started", process_started=True, verified=False,
+            output="Launched Chrome with URL https://www.youtube.com.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desk = Path(tmp) / "Desktop"
+            desk.mkdir()
+            opened = []
+            with patch("core.automation.windows_apps._resolve_user_folder", return_value=desk), \
+                 patch("core.automation.user_directed.open_url_in_default_browser", return_value=ok_browser) as mock_ud, \
+                 patch("core.automation.windows_apps.open_url_in_default_browser", return_value=ok_browser) as mock_wa, \
+                 patch("core.automation.windows_apps.launch_windows_app", return_value=ok_browser) as mock_app, \
+                 patch("os.startfile", side_effect=opened.append):
+                # 1) "Can you open Google Chrome?"
+                r1 = orch.process("Can you open Google Chrome?")
+                self.assertIn("completed", r1)
+                self.assertTrue(mock_app.called)
+
+                # 2) "I want you to open Google Chrome, then open YouTube and play Justin Bieber's baby song."
+                mock_ud.reset_mock()
+                r2 = orch.process("I want you to open Google Chrome, then open YouTube and play Justin Bieber's baby song.")
+                self.assertTrue(mock_ud.called, f"Expected browser open, got: {r2!r}")
+                self.assertEqual((mock_ud.call_args[1].get("browser") or "").lower(), "google chrome")
+                self.assertIn("Justin+Bieber", mock_ud.call_args[0][0])
+
+                # 3) "Any open Google Chrome and go to YouTube and play baby song by Justin Bieber"
+                mock_ud.reset_mock()
+                r3 = orch.process("Any open Google Chrome and go to YouTube and play baby song by Justin Bieber")
+                self.assertTrue(mock_ud.called, f"Expected browser open, got: {r3!r}")
+                self.assertEqual((mock_ud.call_args[1].get("browser") or "").lower(), "google chrome")
+                self.assertIn("baby+song", mock_ud.call_args[0][0])
+
+                # 4) "Go to desktop, open a blank, create a blank word file and rename it as 2027 goals."
+                r4 = orch.process("Go to desktop, open a blank, create a blank word file and rename it as 2027 goals.")
+                self.assertTrue(r4.startswith("[completed_verified]"), f"Unexpected: {r4!r}")
+                created = desk / "2027 goals.docx"
+                self.assertTrue(created.is_file())
+                self.assertTrue(verify_docx_container(created))
+
+                # 5) "Please open it!" opens the just-created .docx
+                r5 = orch.process("Please open it!")
+                self.assertEqual(opened, [str(created)])
+                self.assertIn("cannot confirm", r5.lower())
+
+                # 6) "No, I want you to create a word file."
+                r6 = orch.process("No, I want you to create a word file.")
+                self.assertTrue(r6.startswith("[completed_verified]"), f"Unexpected: {r6!r}")
+                self.assertTrue((desk / "New Document.docx").is_file())
+
+                # None of these action commands should have fallen back to the LLM!
+                prov.chat.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

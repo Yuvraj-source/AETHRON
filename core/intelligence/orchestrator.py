@@ -527,10 +527,12 @@ class AethronOrchestrator:
         # Strip optional leading wake/address/politeness prefixes so voice & typed
         # commands like "Akari, please open Chrome and play..." always route consistently.
         low_clean = user_message.strip()
-        for _ in range(3):
+        for _ in range(4):
             stripped = re.sub(
                 r"^(?:(?:hey|hi|hello)[,!.\s]+)?(?:akari|akira|aethron)[,!.\s]+|"
-                r"^(?:please|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+",
+                r"^(?:no|ok|okay|well|so|any|um|uh)[,!\s]+|"
+                r"^(?:please|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+|"
+                r"^i\s+(?:want|would\s+like|need)\s+(?:you\s+)?to\s+",
                 "",
                 low_clean,
                 flags=re.IGNORECASE,
@@ -623,12 +625,16 @@ class AethronOrchestrator:
 
         # Direct user-directed browser/app/file execution (honest status reporting, never LLM roleplay!).
         _is_direct_action = bool(re.match(
-            r"^(?:open|launch|start|go\s+to|play|watch|find|look\s+(?:for|up)|"
+            r"^(?:open|launch|start|create|go\s+to|play|watch|find|look\s+(?:for|up)|"
             r"search\s+(?:youtube|the\s+web|google|browser|for)|calculate|compute)\b",
             low_clean,
             re.IGNORECASE,
         )) or bool(re.search(
-            r"\b(?:want|would\s+like|need)\s+to\s+(?:search|look\s+(?:for|up)|find|play|watch|open|launch)\b",
+            r"\b(?:create|make)\s+(?:a\s+)?(?:new\s+)?(?:blank\s+)?(?:word|docx)\s+(?:file|document|doc)\b",
+            low_clean,
+            re.IGNORECASE,
+        )) or bool(re.search(
+            r"\b(?:want|would\s+like|need)\s+(?:you\s+)?to\s+(?:search|look\s+(?:for|up)|find|play|watch|open|launch|create)\b",
             low_clean,
             re.IGNORECASE,
         ))
@@ -1704,6 +1710,78 @@ class AethronOrchestrator:
             )
 
         low = command.strip().lower().rstrip(".!?")
+
+        # Follow-up "open it" for the most recently created local file/document.
+        if re.fullmatch(r"(?:open|launch|start)\s+(?:it|that|the\s+file|the\s+document)", low):
+            last_path = getattr(self, "_last_created_path", "")
+            if last_path:
+                from pathlib import Path as _P
+                import os as _os
+                lp = _P(last_path)
+                if lp.is_file():
+                    print(f"[ActionRoute] kind=open_last_file target={str(lp)!r} executor=os.startfile", flush=True)
+                    try:
+                        _os.startfile(str(lp))  # type: ignore[attr-defined]
+                        return (
+                            f"[completed_unverified] Requested Windows to open '{lp.name}', "
+                            "but I cannot confirm the window opened."
+                        )
+                    except Exception as exc:
+                        return f"[failed] Could not open '{lp.name}': {exc}"
+                return f"[failed] Previously created file '{lp.name}' no longer exists."
+            return "[clarification_required] What would you like me to open?"
+
+        # Direct blank Word (.docx) document creation on Desktop (reuses safe_task_tools OOXML creator & verifier).
+        if re.search(r"\b(?:create|make)\s+(?:a\s+)?(?:new\s+)?(?:blank\s+)?(?:word|docx)\s+(?:file|document|doc)\b", low):
+            from pathlib import Path as _P
+            import os as _os
+            from core.automation.windows_apps import _resolve_user_folder
+            from core.testing.safe_task_tools import create_valid_blank_docx, verify_docx_container
+
+            desk = _resolve_user_folder("desktop")
+            if desk is None:
+                return "[failed] Could not locate your Windows Desktop folder."
+            m_name = re.search(
+                r"\b(?:rename(?:\s+it)?\s+(?:as|to)|name(?:\s+it)?\s+(?:as|to)?|called?)\s+([a-z0-9 _\-]+?)(?:\s+and\s+open\b|\s+then\s+open\b|[.,;!?]*$)",
+                command.strip(),
+                re.IGNORECASE,
+            )
+            raw_name = (m_name.group(1).strip().strip("\"'") if m_name else "New Document")
+            safe_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_name).strip(" .") or "New Document"
+            if not safe_name.lower().endswith(".docx"):
+                safe_name = f"{safe_name}.docx"
+            doc_path = desk / safe_name
+            stem = doc_path.stem
+            counter = 2
+            while doc_path.exists() and counter < 100:
+                doc_path = desk / f"{stem} ({counter}).docx"
+                counter += 1
+            print(f"[ActionRoute] kind=create_docx target={str(doc_path)!r} executor=create_valid_blank_docx", flush=True)
+            try:
+                create_valid_blank_docx(doc_path)
+            except Exception as exc:
+                print(f"[ActionRoute] result=failed error={exc!r}", flush=True)
+                return f"[failed] Could not create Word document '{doc_path.name}': {exc}"
+            if not doc_path.is_file() or not verify_docx_container(doc_path):
+                print(f"[ActionRoute] result=failed error='DOCX verification failed'", flush=True)
+                return f"[failed] Created '{doc_path.name}', but it failed OOXML DOCX verification."
+            self._last_created_path = str(doc_path)
+            print(f"[ActionRoute] result=file_created verified=True path={str(doc_path)!r}", flush=True)
+            wants_open = bool(re.search(r"\b(?:and|then)\s+open(?:\s+it|\s+the\s+(?:file|document))?\b", low))
+            if wants_open:
+                try:
+                    _os.startfile(str(doc_path))  # type: ignore[attr-defined]
+                    return (
+                        f"[completed_unverified] Created and verified '{doc_path.name}' on your Desktop, "
+                        "and requested Windows to open it, but I cannot confirm the window opened."
+                    )
+                except Exception as exc:
+                    return (
+                        f"[failed] Created and verified '{doc_path.name}' on your Desktop, "
+                        f"but failed to open it: {exc}"
+                    )
+            return f"[completed_verified] Created and verified blank Word document '{doc_path.name}' on your Desktop."
+
         # Multi-app launch ("Open Chrome, Excel, and Notepad.") runs BEFORE single-app planners
         # so substrings like "notepad" or "calculator" never hijack the whole list.
         m_multi = re.match(r"^(?:open|launch)\s+(.+)$", low)

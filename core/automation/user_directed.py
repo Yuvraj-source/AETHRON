@@ -213,7 +213,7 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
     low = text.lower()
     m_browser = re.search(
         r"\b(?:in|using|with)\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)\b"
-        r"|^\s*(?:please\s+)?(?:open|launch)\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)\s+and\b",
+        r"|^\s*(?:please\s+)?(?:open|launch|start)\s+(?:my\s+|the\s+)?(firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave)(?:,?\s+then\b|\s+and\b)",
         text,
         re.IGNORECASE,
     )
