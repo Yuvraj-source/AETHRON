@@ -571,18 +571,41 @@ class AethronOrchestrator:
             return "[completed_verified] Shutdown requested."
 
         # Explicit local clock/date query (always answered accurately from Windows local clock).
-        if re.fullmatch(
-            r"(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time(?:\s+(?:right\s+)?now)?\??|"
-            r"what\s+time\s+is\s+it(?:\s+(?:right\s+)?now)?\??|"
-            r"(?:tell\s+me\s+the\s+time|current\s+time|time\s+please)[.?!]?)",
+        _is_time_q = bool(re.fullmatch(
+            r"(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time(?:\s+(?:right\s+)?now)?|"
+            r"what\s+time\s+is\s+it(?:\s+(?:right\s+)?now)?|"
+            r"tell\s+me\s+the\s+(?:current\s+)?time|current\s+time|time\s+please)[.?!]*",
             low_clean,
             re.IGNORECASE,
-        ):
+        ))
+        _is_date_q = bool(re.fullmatch(
+            r"(?:what(?:'s|\s+is)\s+(?:today'?s?|the\s+current)\s+date|"
+            r"what\s+date\s+is\s+it(?:\s+today)?|"
+            r"what\s+day\s+is\s+(?:it|today)|"
+            r"today'?s?\s+date|current\s+date|tell\s+me\s+the\s+date)[.?!]*",
+            low_clean,
+            re.IGNORECASE,
+        ))
+        _is_datetime_q = bool(re.fullmatch(
+            r"(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?(?:time\s+and\s+date|date\s+and\s+time)|"
+            r"current\s+(?:time\s+and\s+date|date\s+and\s+time)|"
+            r"tell\s+me\s+the\s+(?:time\s+and\s+date|date\s+and\s+time))[.?!]*",
+            low_clean,
+            re.IGNORECASE,
+        ))
+        if _is_time_q or _is_date_q or _is_datetime_q:
             from datetime import datetime as _dt
             local_now = _dt.now().astimezone()
             now_str = local_now.strftime("%I:%M %p").lstrip("0")
+            date_str = local_now.strftime("%A, %B %d, %Y").replace(" 0", " ")
             tz_name = local_now.tzname() or ""
-            response = f"It's {now_str}" + (f" ({tz_name})." if tz_name else ".")
+            tz_suffix = f" ({tz_name})" if tz_name else ""
+            if _is_datetime_q:
+                response = f"It's {now_str}{tz_suffix} on {date_str}."
+            elif _is_date_q:
+                response = f"Today is {date_str}{tz_suffix}."
+            else:
+                response = f"It's {now_str}{tz_suffix}."
             self._record_interaction(user_message, response)
             self.conversation.record_user(user_message)
             self.conversation.record_assistant(response)

@@ -143,6 +143,63 @@ class TestCoreRecoveryRegression(unittest.TestCase):
         self.assertNotIn("completed_unverified", spoken[0])
         self.assertIn("YouTube", spoken[0])
 
+    def test_desktop_app_handle_event_all_states_no_nameerror(self) -> None:
+        import tkinter as tk
+        from desktop.app import AethronDesktopApp
+        from desktop.controller import (
+            DesktopEvent,
+            STATE_ERROR,
+            STATE_EXECUTING_MISSION,
+            STATE_LISTENING,
+            STATE_READY,
+            STATE_SPEAKING,
+            STATE_THINKING,
+            STATE_UNAVAILABLE,
+            STATE_WAITING_APPROVAL,
+        )
+
+        root = tk.Tk()
+        root.withdraw()
+        mock_prov = MagicMock()
+        mock_prov.name = "mock"
+        mock_prov.model = "mock"
+        mock_prov.is_available.return_value = True
+        ctrl = DesktopController(orchestrator=AethronOrchestrator(provider=mock_prov), tts_speak=lambda text: True)
+        app = AethronDesktopApp(controller=ctrl, root=root)
+        try:
+            for st in (
+                STATE_READY,
+                STATE_LISTENING,
+                STATE_THINKING,
+                STATE_EXECUTING_MISSION,
+                STATE_SPEAKING,
+                STATE_WAITING_APPROVAL,
+                STATE_ERROR,
+                STATE_UNAVAILABLE,
+            ):
+                app._handle_event(DesktopEvent(kind="state", payload={"state": st, "detail": f"Test {st}"}))
+        finally:
+            app._destroyed = True
+            root.destroy()
+
+    def test_clock_and_date_fast_path_matches_local_windows_clock(self) -> None:
+        from datetime import datetime as _dt
+
+        orch = AethronOrchestrator(provider=MagicMock())
+        now = _dt.now().astimezone()
+        expected_hour = now.strftime("%I:%M %p").lstrip("0")
+        expected_date = now.strftime("%A, %B %d, %Y").replace(" 0", " ")
+
+        t_resp = orch.process("What time is it right now?")
+        self.assertIn(expected_hour, t_resp)
+
+        d_resp = orch.process("What is today's date?")
+        self.assertIn(expected_date, d_resp)
+
+        dt_resp = orch.process("What is the current time and date?")
+        self.assertIn(expected_hour, dt_resp)
+        self.assertIn(expected_date, dt_resp)
+
 
 if __name__ == "__main__":
     unittest.main()

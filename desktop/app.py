@@ -1808,6 +1808,7 @@ class AethronDesktopApp:
             self.status_badge.configure(text=f"● {detail}", fg=col)
             self.rail_status_dot.configure(fg=col)
             if hasattr(self, "welcome_state_lbl"):
+                p = self.palette
                 _vis_map = {
                     STATE_LISTENING: ("Listening...", p.status_listening),
                     STATE_THINKING: ("Thinking...", p.status_thinking),
@@ -1890,9 +1891,16 @@ class AethronDesktopApp:
     def _poll_events(self) -> None:
         if self._destroyed:
             return
-        for event in self.controller.drain_events():
-            self._handle_event(event)
-        self.root.after(POLL_INTERVAL_MS, self._poll_events)
+        try:
+            for event in self.controller.drain_events():
+                try:
+                    self._handle_event(event)
+                except Exception as exc:
+                    import sys
+                    print(f"[UI:_handle_event error] {event.kind}: {exc}", file=sys.stderr, flush=True)
+        finally:
+            if not self._destroyed:
+                self.root.after(POLL_INTERVAL_MS, self._poll_events)
 
     def _animate_loop(self) -> None:
         if self._destroyed:
