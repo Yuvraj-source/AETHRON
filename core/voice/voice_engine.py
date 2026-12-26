@@ -305,7 +305,7 @@ def _play_with_interruption(audio, sample_rate):
 
 
 _STATUS_TAG_RE = re.compile(
-    r"\[(?:completed_unverified|completed_verified|launched_unverified|"
+    r"\[(?:completed_unverified|completed_verified|launched_unverified|process_started|"
     r"draft_ready_unverified|failed|cancelled|awaiting_approval|"
     r"approval_required|send_approval_required|blocked_policy|"
     r"blocked_whatsapp_policy|blocked_shell|app_not_found|"
@@ -376,10 +376,12 @@ def format_text_for_speech(text: str) -> str:
     cleaned = _DISCLAIMER_RE.sub("", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
-    if is_unverified and cleaned and "cannot confirm" not in cleaned.lower() and "not verified" not in cleaned.lower():
+    if is_unverified and cleaned and not any(
+        k in cleaned.lower() for k in ("cannot confirm", "not verified", "not independently", "process confirmed")
+    ):
         if not cleaned.endswith((".", "!", "?")):
             cleaned += "."
-        cleaned += " I cannot confirm it succeeded."
+        cleaned += " Page load or window visibility was not verified."
     return cleaned
 
 

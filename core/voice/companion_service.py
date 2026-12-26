@@ -1096,9 +1096,10 @@ class VoiceCompanionService:
                             self._enqueue_speech("Listening.", gen=self._current_speech_gen())
                             continue
 
-                        # 2) ACTIVE TTS/BUSY INTERRUPT: only check strict wake-prefixed control phrases
-                        # during ack/busy. During listening, normal Whisper STT handles ALL commands
-                        # (including mute/shutdown) cleanly without forced-choice Vosk false triggers.
+                        # 2) ACTIVE TTS/BUSY INTERRUPT:
+                        # - Check strict wake-prefixed control phrases (stop/cancel/shutdown).
+                        # - Also allow strict "Hey Akira" barge-in while TTS is actively speaking/reading
+                        #   so the user can immediately interrupt speech and issue a new command.
                         if mode in ("ack", "busy"):
                             ctrl_cmd = _check_control(raw)
                             if ctrl_cmd is not None:
@@ -1107,6 +1108,30 @@ class VoiceCompanionService:
                                     break
                                 _enter_standby("Returned to standby after control command.")
                                 continue
+                            if mode == "busy" and self._tts_active.is_set():
+                                if wake_rec.AcceptWaveform(raw):
+                                    w_res = json.loads(wake_rec.Result())
+                                    w_clean = strip_unk_tokens(w_res.get("text", ""))
+                                    if w_clean and matches_wake_phrase(w_clean) and is_confident_wake_result(w_res):
+                                        print(f"[BargeIn:wake] {w_clean!r} interrupted active TTS!", flush=True)
+                                        self._cancel_all_and_bump_gens()
+                                        with self._lock:
+                                            self._session_active = True
+                                            self._last_wake_at = datetime.now().strftime("%H:%M:%S")
+                                            self._last_wake_phrase = w_clean
+                                            self._echo_guard_until = time.monotonic() + ECHO_GUARD_SECONDS
+                                        session_started_at = time.monotonic()
+                                        last_activity_at = session_started_at
+                                        has_handled_command = False
+                                        was_active = False
+                                        wake_rec.Reset()
+                                        ctrl_rec.Reset()
+                                        _reset_vad()
+                                        _set_mode("listening")
+                                        self._set_state(
+                                            STATE_LISTENING,
+                                            f"Interrupted — listening for command (up to {int(self.command_wait_timeout_s)}s)...",
+                                        )
                             continue
 
                         # During echo tail, NEVER run VAD command capture.

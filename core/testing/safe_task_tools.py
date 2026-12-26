@@ -85,6 +85,47 @@ def create_valid_blank_docx(path: Path) -> None:
         zf.writestr("word/document.xml", _DOCX_DOC)
 
 
+def write_docx_text(path: Path, text: str) -> None:
+    """Write a valid OOXML Word (.docx) container containing ``text`` paragraphs (stdlib only)."""
+    from xml.sax.saxutils import escape as _xml_escape
+
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    paragraphs = []
+    for line in lines:
+        if line:
+            escaped = _xml_escape(line)
+            paragraphs.append(f'<w:p><w:r><w:t xml:space="preserve">{escaped}</w:t></w:r></w:p>')
+        else:
+            paragraphs.append("<w:p/>")
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{"".join(paragraphs)}<w:sectPr/></w:body></w:document>'
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", _DOCX_CONTENT_TYPES)
+        zf.writestr("_rels/.rels", _DOCX_RELS)
+        zf.writestr("word/document.xml", doc_xml)
+
+
+def read_docx_text(path: Path) -> str:
+    """Read plain text from all ``<w:t>`` elements inside a .docx container (stdlib only)."""
+    if not path.is_file():
+        return ""
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        paras = []
+        for p in root.findall(".//w:p", ns):
+            texts = [t.text for t in p.findall(".//w:t", ns) if t.text]
+            paras.append("".join(texts))
+        return "\n".join(paras).strip()
+    except Exception:
+        return ""
+
+
 def verify_docx_container(path: Path) -> bool:
     """Independently verify that ``path`` is a readable, valid OOXML .docx container."""
     if not path.is_file() or path.stat().st_size == 0:

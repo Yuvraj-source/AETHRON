@@ -327,13 +327,21 @@ class TestCoreRecoveryRegression(unittest.TestCase):
     def test_false_success_prevented_and_popen_failure_reported(self) -> None:
         from core.automation.windows_apps import launch_windows_app, open_url_in_default_browser
 
-        # Unverified speech must explicitly state it cannot confirm success (no confident claim).
+        # Unverified speech must explicitly state what was NOT verified (no confident claim).
         spoken = format_text_for_speech(
             "[completed_unverified] Requested the browser to open YouTube (https://www.youtube.com). "
             "Page load and content are not independently verified."
         )
         self.assertNotIn("http", spoken.lower())
-        self.assertIn("cannot confirm", spoken.lower())
+        self.assertIn("not verified", spoken.lower())
+
+        # [process_started] preserves specific verified-process status without generic uncertainty.
+        sp_proc = format_text_for_speech(
+            "[process_started] Launched Google Chrome with YouTube. Chrome is running, though page load is not verified."
+        )
+        self.assertNotIn("process_started", sp_proc)
+        self.assertIn("Chrome is running", sp_proc)
+        self.assertNotIn("cannot confirm it succeeded", sp_proc.lower())
 
         # launch_windows_app must NOT set process_started=True if process check returns False.
         res_unconf = launch_windows_app(
@@ -420,6 +428,37 @@ class TestCoreRecoveryRegression(unittest.TestCase):
 
                 # None of these action commands should have fallen back to the LLM!
                 prov.chat.assert_not_called()
+
+    def test_docx_text_write_read_and_orchestrator_create_and_type(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from core.testing.safe_task_tools import read_docx_text, verify_docx_container, write_docx_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desk = Path(tmp) / "Desktop"
+            desk.mkdir()
+            # 1) Direct write/read with multi-line & XML-escaped characters.
+            sample = desk / "Test.docx"
+            write_docx_text(sample, "Hello World\nA < B & C > D")
+            self.assertTrue(verify_docx_container(sample))
+            self.assertEqual(read_docx_text(sample), "Hello World\nA < B & C > D")
+
+            # 2) Full orchestrator command: create, type Hello World, verify saved content.
+            prov = MagicMock()
+            orch = AethronOrchestrator(provider=prov)
+            with patch("core.automation.windows_apps._resolve_user_folder", return_value=desk), \
+                 patch("core.automation.windows_apps.resolve_windows_application", return_value=MagicMock(found=False, executable="")), \
+                 patch("os.startfile") as mock_sf:
+                resp = orch.process(
+                    "Hey Akari, create a blank Word document on my Desktop, open it, and type Hello World in that document."
+                )
+            self.assertIn("Hello World", resp)
+            created = desk / "New Document.docx"
+            self.assertTrue(created.is_file())
+            self.assertTrue(verify_docx_container(created))
+            self.assertIn("Hello World", read_docx_text(created))
+            self.assertTrue(mock_sf.called)
+            prov.chat.assert_not_called()
 
 
 if __name__ == "__main__":

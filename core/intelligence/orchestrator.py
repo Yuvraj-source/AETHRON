@@ -1733,16 +1733,36 @@ class AethronOrchestrator:
 
         # Direct blank Word (.docx) document creation on Desktop (reuses safe_task_tools OOXML creator & verifier).
         if re.search(r"\b(?:create|make)\s+(?:a\s+)?(?:new\s+)?(?:blank\s+)?(?:word|docx)\s+(?:file|document|doc)\b", low):
-            from pathlib import Path as _P
             import os as _os
-            from core.automation.windows_apps import _resolve_user_folder
-            from core.testing.safe_task_tools import create_valid_blank_docx, verify_docx_container
+            from core.automation.windows_apps import (
+                _resolve_user_folder,
+                _try_focus_window_for_process,
+                is_process_running,
+                resolve_windows_application,
+            )
+            from core.testing.safe_task_tools import (
+                create_valid_blank_docx,
+                read_docx_text,
+                verify_docx_container,
+                write_docx_text,
+            )
 
             desk = _resolve_user_folder("desktop")
             if desk is None:
                 return "[failed] Could not locate your Windows Desktop folder."
+            m_text = re.search(
+                r"\b(?:and\s+)?(?:type|write|insert|add|put)\s+[\"']?(.+?)[\"']?"
+                r"(?:\s+(?:in|into)\s+(?:that|the|this|my)?\s*(?:word\s+)?(?:document|file|doc))?\s*[.!?]*$",
+                command.strip(),
+                re.IGNORECASE,
+            )
+            text_to_write = m_text.group(1).strip().strip("\"'") if m_text else ""
+            # Avoid capturing trailing filename clauses as document body text.
+            if text_to_write and re.match(r"^(?:blank\s+)?(?:word|docx)\s+(?:file|document)\b", text_to_write, re.IGNORECASE):
+                text_to_write = ""
+
             m_name = re.search(
-                r"\b(?:rename(?:\s+it)?\s+(?:as|to)|name(?:\s+it)?\s+(?:as|to)?|called?)\s+([a-z0-9 _\-]+?)(?:\s+and\s+open\b|\s+then\s+open\b|[.,;!?]*$)",
+                r"\b(?:rename(?:\s+it)?\s+(?:as|to)|name(?:\s+it)?\s+(?:as|to)?|called?)\s+([a-z0-9 _\-]+?)(?:\s+and\s+(?:open|type|write)\b|\s+then\s+(?:open|type|write)\b|[.,;!?]*$)",
                 command.strip(),
                 re.IGNORECASE,
             )
@@ -1756,31 +1776,80 @@ class AethronOrchestrator:
             while doc_path.exists() and counter < 100:
                 doc_path = desk / f"{stem} ({counter}).docx"
                 counter += 1
-            print(f"[ActionRoute] kind=create_docx target={str(doc_path)!r} executor=create_valid_blank_docx", flush=True)
+            print(
+                f"[ActionRoute] kind=create_docx target={str(doc_path)!r} has_text={bool(text_to_write)} "
+                f"executor={'write_docx_text' if text_to_write else 'create_valid_blank_docx'}",
+                flush=True,
+            )
             try:
-                create_valid_blank_docx(doc_path)
+                if text_to_write:
+                    write_docx_text(doc_path, text_to_write)
+                else:
+                    create_valid_blank_docx(doc_path)
             except Exception as exc:
                 print(f"[ActionRoute] result=failed error={exc!r}", flush=True)
                 return f"[failed] Could not create Word document '{doc_path.name}': {exc}"
             if not doc_path.is_file() or not verify_docx_container(doc_path):
-                print(f"[ActionRoute] result=failed error='DOCX verification failed'", flush=True)
+                print("[ActionRoute] result=failed error='DOCX verification failed'", flush=True)
                 return f"[failed] Created '{doc_path.name}', but it failed OOXML DOCX verification."
+            if text_to_write:
+                saved_text = read_docx_text(doc_path)
+                if text_to_write not in saved_text:
+                    print("[ActionRoute] result=failed error='Saved text verification failed'", flush=True)
+                    return f"[failed] Created '{doc_path.name}', but the requested text could not be verified in the saved file."
             self._last_created_path = str(doc_path)
             print(f"[ActionRoute] result=file_created verified=True path={str(doc_path)!r}", flush=True)
-            wants_open = bool(re.search(r"\b(?:and|then)\s+open(?:\s+it|\s+the\s+(?:file|document))?\b", low))
+
+            wants_open = bool(re.search(
+                r"\b(?:and\s+open|then\s+open|open\s+it|open\s+(?:the|that)\s+(?:file|document|doc))\b",
+                low,
+            ))
+            text_note = f" with verified text '{text_to_write}'" if text_to_write else ""
             if wants_open:
+                import time as _t
+                w_res = resolve_windows_application("microsoft word")
+                if w_res.found and w_res.executable:
+                    try:
+                        import subprocess as _sp
+                        _sp.Popen([w_res.executable, str(doc_path)], shell=False, close_fds=True)
+                        running = False
+                        win_ok = False
+                        win_title = ""
+                        deadline = _t.monotonic() + 3.0
+                        while _t.monotonic() < deadline:
+                            running, _ = is_process_running(w_res.process_names)
+                            if running:
+                                win_ok, win_title = _try_focus_window_for_process(w_res.process_names, doc_path.stem)
+                                if win_ok:
+                                    break
+                            _t.sleep(0.4)
+                        if win_ok:
+                            return (
+                                f"[completed_verified] Created and verified '{doc_path.name}' on your Desktop{text_note}, "
+                                f"and opened it in Microsoft Word ({win_title})."
+                            )
+                        if running:
+                            return (
+                                f"[process_started] Created and verified '{doc_path.name}' on your Desktop{text_note}. "
+                                "Microsoft Word is running, though the window visibility was not verified."
+                            )
+                    except Exception as exc:
+                        return (
+                            f"[failed] Created and verified '{doc_path.name}' on your Desktop{text_note}, "
+                            f"but failed to open it in Microsoft Word: {exc}"
+                        )
                 try:
                     _os.startfile(str(doc_path))  # type: ignore[attr-defined]
                     return (
-                        f"[completed_unverified] Created and verified '{doc_path.name}' on your Desktop, "
-                        "and requested Windows to open it, but I cannot confirm the window opened."
+                        f"[process_started] Created and verified '{doc_path.name}' on your Desktop{text_note}, "
+                        "and requested Windows to open it."
                     )
                 except Exception as exc:
                     return (
-                        f"[failed] Created and verified '{doc_path.name}' on your Desktop, "
+                        f"[failed] Created and verified '{doc_path.name}' on your Desktop{text_note}, "
                         f"but failed to open it: {exc}"
                     )
-            return f"[completed_verified] Created and verified blank Word document '{doc_path.name}' on your Desktop."
+            return f"[completed_verified] Created and verified Word document '{doc_path.name}' on your Desktop{text_note}."
 
         # Multi-app launch ("Open Chrome, Excel, and Notepad.") runs BEFORE single-app planners
         # so substrings like "notepad" or "calculator" never hijack the whole list.
