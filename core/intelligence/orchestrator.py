@@ -1762,7 +1762,7 @@ class AethronOrchestrator:
                 text_to_write = ""
 
             m_name = re.search(
-                r"\b(?:rename(?:\s+it)?\s+(?:as|to)|name(?:\s+it)?\s+(?:as|to)?|called?)\s+([a-z0-9 _\-]+?)(?:\s+and\s+(?:open|type|write)\b|\s+then\s+(?:open|type|write)\b|[.,;!?]*$)",
+                r"\b(?:rename(?:\s+it)?\s+(?:as|to)|named?(?:\s+it)?(?:\s+(?:as|to))?|called?)\s+([a-z0-9 _\-]+?)(?:\s+and\s+(?:open|type|write)\b|\s+then\s+(?:open|type|write)\b|[.,;!?]*$)",
                 command.strip(),
                 re.IGNORECASE,
             )
@@ -1800,10 +1800,10 @@ class AethronOrchestrator:
             self._last_created_path = str(doc_path)
             print(f"[ActionRoute] result=file_created verified=True path={str(doc_path)!r}", flush=True)
 
-            wants_open = bool(re.search(
-                r"\b(?:and\s+open|then\s+open|open\s+it|open\s+(?:the|that)\s+(?:file|document|doc))\b",
-                low,
-            ))
+            # Default to visibly opening the created Word document in Microsoft Word
+            # unless the user explicitly asks not to open it.
+            skip_open = bool(re.search(r"\b(?:without\s+opening|do\s+not\s+open|don'?t\s+open)\b", low))
+            wants_open = not skip_open
             text_note = f" with verified text '{text_to_write}'" if text_to_write else ""
             if wants_open:
                 import time as _t

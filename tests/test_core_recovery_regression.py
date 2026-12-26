@@ -386,6 +386,7 @@ class TestCoreRecoveryRegression(unittest.TestCase):
             desk.mkdir()
             opened = []
             with patch("core.automation.windows_apps._resolve_user_folder", return_value=desk), \
+                 patch("core.automation.windows_apps.resolve_windows_application", return_value=MagicMock(found=False, executable="")), \
                  patch("core.automation.user_directed.open_url_in_default_browser", return_value=ok_browser) as mock_ud, \
                  patch("core.automation.windows_apps.open_url_in_default_browser", return_value=ok_browser) as mock_wa, \
                  patch("core.automation.windows_apps.launch_windows_app", return_value=ok_browser) as mock_app, \
@@ -410,21 +411,32 @@ class TestCoreRecoveryRegression(unittest.TestCase):
                 self.assertIn("baby+song", mock_ud.call_args[0][0])
 
                 # 4) "Go to desktop, open a blank, create a blank word file and rename it as 2027 goals."
+                # Default now opens visibly (via mocked startfile here); file creation verified!
                 r4 = orch.process("Go to desktop, open a blank, create a blank word file and rename it as 2027 goals.")
-                self.assertTrue(r4.startswith("[completed_verified]"), f"Unexpected: {r4!r}")
+                self.assertIn("2027 goals.docx", r4)
                 created = desk / "2027 goals.docx"
                 self.assertTrue(created.is_file())
                 self.assertTrue(verify_docx_container(created))
+                self.assertEqual(opened[-1], str(created))
 
                 # 5) "Please open it!" opens the just-created .docx
+                opened.clear()
                 r5 = orch.process("Please open it!")
                 self.assertEqual(opened, [str(created)])
                 self.assertIn("cannot confirm", r5.lower())
 
-                # 6) "No, I want you to create a word file."
-                r6 = orch.process("No, I want you to create a word file.")
+                # 6) "No, I want you to create a word file without opening."
+                opened.clear()
+                r6 = orch.process("No, I want you to create a word file without opening.")
                 self.assertTrue(r6.startswith("[completed_verified]"), f"Unexpected: {r6!r}")
                 self.assertTrue((desk / "New Document.docx").is_file())
+                self.assertEqual(opened, [])
+
+                # 7) "open Gmail in Google Chrome" routes to mail.google.com, NOT gmail_compose!
+                mock_wa.reset_mock()
+                r7 = orch.process("Hey Akari, open Gmail in Google Chrome.")
+                self.assertIn("mail.google.com", r7)
+                mock_wa.assert_called_with("https://mail.google.com", approved=True, browser="google chrome")
 
                 # None of these action commands should have fallen back to the LLM!
                 prov.chat.assert_not_called()

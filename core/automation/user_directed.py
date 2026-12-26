@@ -250,7 +250,12 @@ def plan_user_directed_action(command: str) -> AutomationActionPlan:
         )
 
     # 4. Gmail compose workflow (NEVER implies permission to send!).
-    if "gmail" in low or ("compose" in low and "email" in low) or ("send" in low and "email" in low):
+    # Plain "open Gmail" / "open Gmail in Chrome" falls through to the browser opener.
+    _is_gmail_compose = (
+        ("compose" in low or "draft" in low or "send" in low or "write" in low or "email" in low or "mail to" in low)
+        and ("gmail" in low or "email" in low)
+    )
+    if _is_gmail_compose:
         em_match = _EMAIL_RE.search(text)
         if not em_match:
             return AutomationActionPlan(

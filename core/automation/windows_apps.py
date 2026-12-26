@@ -306,6 +306,7 @@ _WEBSITE_ALIASES: Dict[str, str] = {
     "github": "https://github.com",
     "google": "https://www.google.com",
     "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
 }
 
 
@@ -687,6 +688,17 @@ def launch_windows_app(
         running, matched = checker(res.process_names)
 
     if running:
+        win_ok = False
+        win_title = ""
+        if launcher is None:
+            win_ok, win_title = _try_focus_window_for_process(res.process_names, res.app_name)
+        if win_ok:
+            return WindowsActionResult(
+                action_kind="launch_app", target=res.app_name, status="completed_verified",
+                process_started=True, window_detected=True, verified=True,
+                executable=res.executable,
+                output=f"Opened '{res.app_name}' ({res.executable}) — visible window confirmed: {win_title}.",
+            )
         return WindowsActionResult(
             action_kind="launch_app", target=res.app_name, status="process_started",
             process_started=True, window_detected=False, verified=True,
@@ -759,6 +771,14 @@ def open_url_in_default_browser(
                     time.sleep(0.5)
                     running, matched = is_process_running(b_res.process_names)
             if running:
+                win_ok, win_title = _try_focus_window_for_process(b_res.process_names)
+                if win_ok:
+                    return WindowsActionResult(
+                        action_kind="open_browser", target=url, status="process_started",
+                        process_started=True, window_detected=True, verified=False,
+                        executable=b_res.executable,
+                        output=f"Opened '{b_res.app_name}' (visible window confirmed: {win_title}) with URL {url}. Webpage load is NOT independently verified.",
+                    )
                 return WindowsActionResult(
                     action_kind="open_browser", target=url, status="process_started",
                     process_started=True, window_detected=False, verified=False,
