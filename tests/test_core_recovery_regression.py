@@ -275,6 +275,14 @@ class TestCoreRecoveryRegression(unittest.TestCase):
             self.assertIsNone(open_local_file_or_folder("microsoft word", base_dirs={"desktop": desk}, opener=opened.append))
             self.assertIsNone(open_local_file_or_folder("google chrome", base_dirs={"desktop": desk}, opener=opened.append))
 
+            # 7) "the word file on my desktop named cover letter" strips "named" stop word!
+            cov = desk / "Yuvraj Cover Letter.docx"
+            cov.write_bytes(b"docx")
+            opened.clear()
+            r_named = open_local_file_or_folder("the word file on my desktop named cover letter", base_dirs={"desktop": desk}, opener=opened.append)
+            self.assertEqual(r_named.status, "launched_unverified")
+            self.assertEqual(opened, [str(cov)])
+
     def test_exact_live_youtube_and_chrome_voice_commands_execute_without_llm(self) -> None:
         prov = MagicMock()
         orch = AethronOrchestrator(provider=prov)

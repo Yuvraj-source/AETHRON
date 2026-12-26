@@ -804,6 +804,75 @@ _DOC_CATEGORY_EXTS: List[Tuple[Tuple[str, ...], Tuple[str, ...]]] = [
 _USER_FOLDER_NAMES = ("desktop", "documents", "downloads", "pictures", "music", "videos")
 
 
+def _try_focus_window_for_process(
+    process_names: Sequence[str],
+    title_hint: str = "",
+) -> Tuple[bool, str]:
+    """Find a visible top-level Windows window for ``process_names``, restore if minimized,
+    and attempt to bring it to the foreground. Returns ``(found_visible, title)``."""
+    import sys
+    if sys.platform != "win32" or not process_names:
+        return False, ""
+    pids = set()
+    for name in process_names:
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=5, shell=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                parts = [p.strip('"') for p in line.split('","')]
+                if len(parts) >= 2 and parts[1].isdigit():
+                    pids.add(int(parts[1]))
+        except Exception:
+            continue
+    if not pids:
+        return False, ""
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        found: List[Tuple[int, str]] = []
+        hint = (title_hint or "").strip().lower()
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value not in pids:
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if title:
+                found.append((int(hwnd), title))
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        if not found:
+            return False, ""
+        # Prefer the window matching the document title hint if present.
+        chosen_hwnd, chosen_title = found[0]
+        if hint:
+            for h, t in found:
+                if hint in t.lower():
+                    chosen_hwnd, chosen_title = h, t
+                    break
+        SW_RESTORE = 9
+        user32.ShowWindow(chosen_hwnd, SW_RESTORE)
+        user32.SetForegroundWindow(chosen_hwnd)
+        return True, chosen_title
+    except Exception:
+        return False, ""
+
+
 def _resolve_user_folder(name: str, base_dirs: Optional[Dict[str, Path]] = None) -> Optional[Path]:
     key = name.strip().lower()
     if base_dirs and key in base_dirs:
@@ -905,17 +974,22 @@ def open_local_file_or_folder(
             allowed_exts = exts
             break
 
-    # Extract explicit filename token if present (ignoring generic words).
-    m_ext = re.search(r"([a-z0-9_\-.]+\.(?:docx?|rtf|pdf|txt|md|xlsx?|csv|pptx?))", desc)
+    # Extract explicit filename (supporting spaces in filenames like "Yuvraj Cover Letter.docx").
+    m_named_ext = re.search(
+        r"\b(?:named|called|titled)\s+([a-z0-9 _\-.]+\.(?:docx?|rtf|pdf|txt|md|xlsx?|csv|pptx?))",
+        desc,
+    )
+    m_ext = m_named_ext or re.search(r"([a-z0-9_\-.]+\.(?:docx?|rtf|pdf|txt|md|xlsx?|csv|pptx?))", desc)
     name_filter = ""
     if m_ext:
-        name_filter = m_ext.group(1).lower()
+        name_filter = " ".join(m_ext.group(1).strip().lower().split())
     else:
         stop_words = {
             "a", "an", "the", "my", "this", "that", "file", "files", "document",
             "documents", "doc", "word", "pdf", "excel", "spreadsheet", "powerpoint",
             "presentation", "text", "txt", "note", "notes", "docx", "xlsx", "pptx",
             "folder", "on", "in", "from", "please", "open", "launch", "start",
+            "named", "name", "called", "titled", "with", "as", "for", "of",
         }
         tokens = [t for t in re.findall(r"[a-z0-9_\-]+", desc) if t not in stop_words and len(t) >= 2]
         name_filter = " ".join(tokens)
@@ -936,7 +1010,8 @@ def open_local_file_or_folder(
 
     if name_filter:
         if "." in name_filter:
-            matches = [p for p in entries if p.name.lower() == name_filter or name_filter in p.name.lower()]
+            exact = [p for p in entries if p.name.lower() == name_filter]
+            matches = exact if exact else [p for p in entries if name_filter in p.name.lower()]
         else:
             ftoks = name_filter.split()
             matches = [p for p in entries if all(t in p.stem.lower() for t in ftoks)]
@@ -959,11 +1034,68 @@ def open_local_file_or_folder(
         )
 
     chosen = matches[0]
-    try:
-        if opener is not None:
+    if opener is not None:
+        try:
             opener(str(chosen))
-        else:
-            os.startfile(str(chosen))  # type: ignore[attr-defined]
+        except Exception as exc:
+            return WindowsActionResult(
+                action_kind="open_file", target=str(chosen), status="failed",
+                error=f"Failed to open '{chosen.name}': {exc}",
+            )
+        return WindowsActionResult(
+            action_kind="open_file", target=str(chosen), status="launched_unverified",
+            process_started=False, window_detected=False, verified=False,
+            output=f"Requested Windows to open '{chosen.name}' from your {folder_key.title()}, but I cannot confirm the window opened.",
+        )
+
+    # Launch Word documents explicitly via resolved WINWORD.EXE so we can confirm
+    # both the running process and visible foreground window honestly.
+    if chosen.suffix.lower() in (".docx", ".doc", ".rtf"):
+        w_res = resolve_windows_application("microsoft word")
+        if w_res.found and w_res.executable:
+            try:
+                subprocess.Popen([w_res.executable, str(chosen)], shell=False, close_fds=True)
+            except Exception as exc:
+                return WindowsActionResult(
+                    action_kind="open_file", target=str(chosen), status="failed",
+                    executable=w_res.executable,
+                    error=f"Failed to launch Microsoft Word for '{chosen.name}': {exc}",
+                )
+            running = False
+            matched: List[str] = []
+            win_ok = False
+            win_title = ""
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                running, matched = is_process_running(w_res.process_names)
+                if running:
+                    win_ok, win_title = _try_focus_window_for_process(w_res.process_names, chosen.stem)
+                    if win_ok:
+                        break
+                time.sleep(0.4)
+            if win_ok:
+                return WindowsActionResult(
+                    action_kind="open_file", target=str(chosen), status="completed_verified",
+                    process_started=True, window_detected=True, verified=True,
+                    executable=w_res.executable,
+                    output=f"Opened '{chosen.name}' in Microsoft Word (visible window confirmed: {win_title}).",
+                )
+            if running:
+                return WindowsActionResult(
+                    action_kind="open_file", target=str(chosen), status="process_started",
+                    process_started=True, window_detected=False, verified=False,
+                    executable=w_res.executable,
+                    output=f"Launched Microsoft Word for '{chosen.name}' (process confirmed: {', '.join(matched)}), but I cannot confirm the window is visible.",
+                )
+            return WindowsActionResult(
+                action_kind="open_file", target=str(chosen), status="launched_unverified",
+                process_started=False, window_detected=False, verified=False,
+                executable=w_res.executable,
+                output=f"Launch requested for Microsoft Word with '{chosen.name}', but running process and window were NOT confirmed.",
+            )
+
+    try:
+        os.startfile(str(chosen))  # type: ignore[attr-defined]
     except Exception as exc:
         return WindowsActionResult(
             action_kind="open_file", target=str(chosen), status="failed",
@@ -971,7 +1103,7 @@ def open_local_file_or_folder(
         )
     return WindowsActionResult(
         action_kind="open_file", target=str(chosen), status="launched_unverified",
-        process_started=True, verified=False,
+        process_started=False, window_detected=False, verified=False,
         output=f"Requested Windows to open '{chosen.name}' from your {folder_key.title()}, but I cannot confirm the window opened.",
     )
 
